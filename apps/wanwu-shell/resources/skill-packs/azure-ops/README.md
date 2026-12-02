@@ -1,7 +1,7 @@
 # Azure ops skill pack (Wanwu)
 
-Installed to `~/.wanwu/skill-packs/azure-ops/` on first Shell launch.
+Revision **3**. Installed to `~/.wanwu/skill-packs/azure-ops/` (refreshed when bundled revision is newer).
 
-- Set `WANWU_SKILLS_ROOT` to this folder (Shell sets it automatically).
-- Shared scripts: `$WANWU_SKILLS_ROOT/_shared/scripts/`
-- Kusto MCP: see `_shared/mcp.kusto.example.toml` → `~/.wanwu/mcp.toml`
+- `WANWU_SKILLS_ROOT` → this folder
+- Skill **kusto-adx** at `kusto-adx/SKILL.md`
+- Helpers: `$WANWU_SKILLS_ROOT/_shared/`

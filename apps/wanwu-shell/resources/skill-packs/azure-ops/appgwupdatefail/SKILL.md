@@ -69,7 +69,7 @@ python $WANWU_SKILLS_ROOT/_shared/get_kusto_token.py https://mabprodmcadx.chinae
 - **本部署有意只注册单 `kusto-mcp`**（多 skill 共享）：避免 N 个集群 × N 个常驻进程，以及上百个同类工具
   进入上下文互相干扰。因此运行时**始终需要 initialize 切库**。
 - **配置生成器**：`$WANWU_SKILLS_ROOT/_shared/gen_mcp_servers.cjs` 从清单生成 `mcp.servers` 条目
-  （`$WANWU_SKILLS_ROOT/_shared/mcp.servers.generated.json`，env 统一注入 `KUSTO_AUTH_METHOD=azure-cli`，永不手抄）。
+  （`~/.wanwu/mcp.toml（模板见 $WANWU_SKILLS_ROOT/_shared/mcp.kusto.example.toml）`，env 统一注入 `KUSTO_AUTH_METHOD=azure-cli`，永不手抄）。
   集群连接变更时只改 clusters.json 并重跑生成器；如需把生成条目合入 openclaw.json（需重启 Gateway），
   按需挑选、不要全量合入；这类带默认库的 server 冷启动后头 ~6-10s 首查会报 `Connection not initialized`，等 2-3s 重试即可。
 

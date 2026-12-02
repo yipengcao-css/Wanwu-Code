@@ -5,10 +5,11 @@ Azure ops 等技能安装在：
 ```
 ~/.wanwu/skill-packs/azure-ops/
   AKS/SKILL.md
+  kusto-adx/SKILL.md    # 包根目录（勿放在 _shared/ 下）
   _shared/scripts/...
 ```
 
-Shell 首次启动会把内置包复制到上述目录，并设置环境变量：
+Shell 首次启动（或内置 `.pack-revision` 更新时）会把资源包复制/刷新到上述目录，并设置环境变量：
 
 - `WANWU_SKILLS_ROOT` → 当前包根目录
 - `WANWU_SKILL_PACKS` → `~/.wanwu/skill-packs`

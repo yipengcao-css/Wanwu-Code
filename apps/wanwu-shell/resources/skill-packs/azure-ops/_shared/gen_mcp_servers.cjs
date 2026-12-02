@@ -8,7 +8,7 @@
  *
  * Input : $WANWU_SKILLS_ROOT/_shared/clusters.json
  *         (array of { "KUSTO_CLUSTER_URL": "...", "KUSTO_DEFAULT_DATABASE": "..." })
- * Output: $WANWU_SKILLS_ROOT/_shared/mcp.servers.generated.json
+ * Output: ~/.wanwu/mcp.toml（模板见 $WANWU_SKILLS_ROOT/_shared/mcp.kusto.example.toml）
  *         ({ "mcp": { "servers": { "kusto-<short>": { command, args, env } } } })
  *
  * Every generated server gets the same env template:
@@ -26,8 +26,7 @@ const HERE = __dirname;
 const SRC = path.join(HERE, "clusters.json");
 const OUT = path.join(HERE, "mcp.servers.generated.json");
 
-const KUSTO_MCP_INDEX =
-  "C:\\Users\\cao.yipeng\\AppData\\Roaming\\npm\\node_modules\\kusto-mcp\\dist\\index.js";
+// kusto-mcp via npx (portable); optional local install: npm i -g kusto-mcp
 
 // --- auth env injected for every server (single place, never hand-copied) ---
 const AUTH_ENV = { KUSTO_AUTH_METHOD: "azure-cli" };
@@ -45,8 +44,8 @@ for (const c of clusters) {
   Object.assign(env, AUTH_ENV); // inject auth env
 
   servers["kusto-" + short] = {
-    command: "node",
-    args: [KUSTO_MCP_INDEX],
+    command: "npx",
+    args: ["-y", "kusto-mcp"],
     env,
   };
 }

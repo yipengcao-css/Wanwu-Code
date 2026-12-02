@@ -1,5 +1,5 @@
 import { app } from "electron";
-import { cpSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_PACK_ID, userSkillPackRoot } from "@wanwu/skills";
@@ -15,19 +15,40 @@ function bundledAzureOpsPack(): string | null {
   return existsSync(monorepo) ? monorepo : null;
 }
 
-function packLooksInstalled(dest: string): boolean {
-  const marker = join(dest, "AKS", "SKILL.md");
-  return existsSync(marker);
+function readPackRevision(dir: string): string {
+  try {
+    return readFileSync(join(dir, ".pack-revision"), "utf8").trim();
+  } catch {
+    return "";
+  }
 }
 
-/** Copy bundled Azure ops pack into `~/.wanwu/skill-packs/azure-ops` on first launch. */
+function packLooksInstalled(dest: string): boolean {
+  return (
+    existsSync(join(dest, "AKS", "SKILL.md")) && existsSync(join(dest, "kusto-adx", "SKILL.md"))
+  );
+}
+
+function needsRefresh(src: string, dest: string): boolean {
+  if (!packLooksInstalled(dest)) return true;
+  if (existsSync(join(dest, "_shared", "kusto-adx", "SKILL.md"))) return true;
+  const srcRev = readPackRevision(src);
+  const destRev = readPackRevision(dest);
+  if (srcRev && srcRev !== destRev) return true;
+  return false;
+}
+
+/** Install or refresh bundled Azure ops pack into `~/.wanwu/skill-packs/azure-ops`. */
 export function ensureUserSkillPackInstalled(): string | null {
   const dest = userSkillPackRoot(homedir(), DEFAULT_PACK_ID);
-  if (packLooksInstalled(dest)) return dest;
   const src = bundledAzureOpsPack();
-  if (!src) return null;
+  if (!src) return packLooksInstalled(dest) ? dest : null;
+
+  if (!needsRefresh(src, dest)) return dest;
+
   try {
     mkdirSync(join(homedir(), ".wanwu", "skill-packs"), { recursive: true });
+    if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
     cpSync(src, dest, {
       recursive: true,
       filter: (p) => {

@@ -3,5 +3,5 @@ command = "npx"
 args = ["-y", "kusto-mcp"]
 env = { KUSTO_AUTH_METHOD = "azure-cli" }
 
-# Install once: npm i -g kusto-mcp  (or rely on npx above)
-# Copy to ~/.wanwu/mcp.toml and adjust cluster URLs per skill (_shared/clusters.json).
+# Copy this file to ~/.wanwu/mcp.toml. Per-query cluster URLs come from
+# $WANWU_SKILLS_ROOT/_shared/clusters.json (initialize in skill steps).

@@ -110,7 +110,7 @@ function scanAgentSkills(dir: string): SkillFile[] {
   return out;
 }
 
-/** Directory skills under a pack root (`<pack>/<name>/SKILL.md` and `_shared/<name>/SKILL.md`). */
+/** Directory skills under a pack root (`<pack>/<name>/SKILL.md` only; `_shared` is helpers, not skills). */
 function scanPackRoot(packRoot: string, packId: string): SkillFile[] {
   if (!existsSync(packRoot)) return [];
   const out: SkillFile[] = [];
@@ -145,21 +145,6 @@ function scanPackRoot(packRoot: string, packId: string): SkillFile[] {
       continue;
     }
     if (name === "SKILL.md") addSkill(packId, entry);
-  }
-
-  const shared = join(packRoot, "_shared");
-  if (existsSync(shared) && statSync(shared).isDirectory()) {
-    for (const name of readdirSync(shared)) {
-      if (SKIP_DIR.has(name) || name.startsWith(".")) continue;
-      const sub = join(shared, name);
-      try {
-        if (!statSync(sub).isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      const skillMd = join(sub, "SKILL.md");
-      if (existsSync(skillMd)) addSkill(`_shared/${name}`, skillMd);
-    }
   }
   return out;
 }
