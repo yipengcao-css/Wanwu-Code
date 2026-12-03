@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { PermissionMode, WanwuConfig, WanwuMode } from "@wanwu/config";
 import type { FetchLike } from "@wanwu/providers";
 import { discoverMemory } from "../memory.js";
-import { renderSkillsForPrompt, resolvePromptSkills } from "../skills.js";
+import { buildSkillCatalog } from "../skills.js";
 import { runPlan } from "../plan.js";
 import { runVerifyDetailed } from "../verify.js";
 import { sessionUpdate } from "./jsonRpcStdio.js";
@@ -27,9 +27,9 @@ export interface AgentContext {
 
 function memoryPreamble(workspaceRoot: string): string {
   const files = discoverMemory(workspaceRoot);
-  const skills = renderSkillsForPrompt(resolvePromptSkills(workspaceRoot, ""));
+  const catalog = buildSkillCatalog(workspaceRoot);
   const chunks: string[] = [];
-  if (skills) chunks.push(`# Skills\n${skills}`);
+  if (catalog) chunks.push(`# Skills (catalog)\n${catalog}`);
   for (const f of files.slice(0, 3)) {
     try {
       const body = readFileSync(f.path, "utf8").slice(0, 1500);

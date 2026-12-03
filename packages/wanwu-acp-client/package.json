@@ -18,6 +18,9 @@
     "lint": "tsc -p tsconfig.json --noEmit",
     "test": "tsx src/client.test.ts && tsx src/launch.test.ts"
   },
+  "dependencies": {
+    "@wanwu/skills": "workspace:*"
+  },
   "devDependencies": {
     "@types/node": "^22.15.21",
     "tsx": "^4.19.4",

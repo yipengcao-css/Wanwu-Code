@@ -60,6 +60,8 @@ function hasFlag(rest: string[], name: string): boolean {
 }
 
 async function main(argv: string[]): Promise<number> {
+  const { applyWanwuAgentEnv } = await import("./agentEnv.js");
+  applyWanwuAgentEnv();
   while (argv[0] === "--") {
     argv = argv.slice(1);
   }

@@ -3,6 +3,7 @@ import { basename, isAbsolute } from "node:path";
 import {
   discoverSkills,
   loadFullSkillBody,
+  renderSkillCatalog,
   selectSkills,
   type SkillFile,
 } from "@wanwu/skills";
@@ -36,7 +37,7 @@ function firstSummary(body: string): string {
   return "";
 }
 
-/** `[SKILLS=a,b]` → explicit list; missing tag → undefined (use workspace default). */
+/** `[SKILLS=a,b]` → explicit list; missing tag → undefined. */
 export function parseAttachedSkillIds(prompt: string): string[] | undefined {
   const m = prompt.match(/\[SKILLS=([^\]]*)\]/);
   if (!m) return undefined;
@@ -105,6 +106,21 @@ function readExternalSkill(absPath: string): SkillFile | undefined {
   };
 }
 
+/** Heuristic: skill name / folder slug appears in user-visible prompt text. */
+export function matchSkillsFromPrompt(prompt: string, all: SkillFile[]): SkillFile[] {
+  const text = stripSkillTags(prompt).toLowerCase();
+  if (!text.trim()) return [];
+  const matched: SkillFile[] = [];
+  for (const s of all) {
+    const slug = s.id.split("/").pop()?.toLowerCase() ?? "";
+    const name = s.name.toLowerCase();
+    const needles = [name, slug].filter((n) => n.length >= 3);
+    if (needles.some((n) => text.includes(n))) pushSkill(matched, s);
+    if (matched.length >= MAX_PROMPT_SKILLS) break;
+  }
+  return matched;
+}
+
 export function stripSkillTags(text: string): string {
   return text
     .replace(/\[SKILL_IMPORT\s+name="[^"]*"\]\n[\s\S]*?\n\[\/SKILL_IMPORT\]\n?/g, "")
@@ -112,13 +128,15 @@ export function stripSkillTags(text: string): string {
     .replace(/\[SKILLS=[^\]]*\]\n?/g, "");
 }
 
+/** Skills whose full SKILL.md is injected this turn (attach tag, picker, prompt match, imports). */
 export function resolvePromptSkills(cwd: string, prompt: string): SkillFile[] {
   const all = discoverSkills(cwd);
   const attached = parseAttachedSkillIds(prompt);
-  const base =
-    attached === undefined
-      ? all.filter((s) => s.source === "workspace").slice(0, MAX_PROMPT_SKILLS)
-      : selectSkills(all, attached);
+  const base: SkillFile[] = [];
+  if (attached !== undefined) {
+    for (const s of selectSkills(all, attached)) pushSkill(base, s);
+  }
+  for (const s of matchSkillsFromPrompt(prompt, all)) pushSkill(base, s);
   const extra = [
     ...parseSkillFilePaths(prompt).flatMap((p) => {
       const skill = readExternalSkill(p);
@@ -128,4 +146,8 @@ export function resolvePromptSkills(cwd: string, prompt: string): SkillFile[] {
   ];
   for (const skill of extra) pushSkill(base, skill);
   return base.slice(0, MAX_PROMPT_SKILLS);
+}
+
+export function buildSkillCatalog(cwd: string): string {
+  return renderSkillCatalog(discoverSkills(cwd));
 }

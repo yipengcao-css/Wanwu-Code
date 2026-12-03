@@ -9,7 +9,10 @@ Azure ops 等技能安装在：
   _shared/scripts/...
 ```
 
-Shell 首次启动（或内置 `.pack-revision` 更新时）会把资源包复制/刷新到上述目录，并设置环境变量：
+Shell 首次启动（或内置 `.pack-revision` 更新时）会把资源包复制/刷新到上述目录。Shell、CLI、VS Code 扩展均会设置环境变量：
+
+- Agent **每轮**在 system 提示里注入**技能目录**（名称 + description），无需先手动附加。
+- 用户 **附加**、`[SKILLS=...]` 或对话中提到技能名（如 `kusto-adx`）时，注入完整 SKILL.md。
 
 - `WANWU_SKILLS_ROOT` → 当前包根目录
 - `WANWU_SKILL_PACKS` → `~/.wanwu/skill-packs`

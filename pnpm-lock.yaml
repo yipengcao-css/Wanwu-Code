@@ -131,6 +131,10 @@ importers:
         version: 4.23.11
 
   packages/wanwu-acp-client:
+    dependencies:
+      '@wanwu/skills':
+        specifier: workspace:*
+        version: link:../wanwu-skills
     devDependencies:
       '@types/node':
         specifier: ^22.15.21

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   loadMcpServers,
   parseQualifiedMcpTool,
@@ -69,6 +69,31 @@ describe("mcp loadConfig", () => {
     expect(servers[0]?.url).toBe("https://mcp.example.test/mcp");
     expect(servers[0]?.transport).toBe("http");
     expect(servers[0]?.oauth?.clientId).toBe("cid");
+  });
+
+  it("merges user ~/.wanwu/mcp.toml with workspace overrides", () => {
+    const home = mkdtempSync(join(tmpdir(), "wanwu-mcp-user-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    mkdirSync(join(home, ".wanwu"), { recursive: true });
+    writeFileSync(
+      join(home, ".wanwu", "mcp.toml"),
+      `[mcp.servers.kusto-mcp]\ncommand = "npx"\nargs = ["-y", "kusto-mcp"]\n`,
+      "utf8",
+    );
+    const root = mkdtempSync(join(tmpdir(), "wanwu-mcp-ws-"));
+    mkdirSync(join(root, ".wanwu"), { recursive: true });
+    writeFileSync(
+      join(root, ".wanwu", "mcp.toml"),
+      `[mcp.servers.kusto-mcp]\ncommand = "node"\nargs = ["override.js"]\n`,
+      "utf8",
+    );
+    const { servers, sources } = loadMcpServers(root);
+    expect(sources?.some((s) => s.includes(home))).toBe(true);
+    const k = servers.find((s) => s.name === "kusto-mcp");
+    expect(k?.command).toBe("node");
+    expect(k?.args).toEqual(["override.js"]);
+    vi.unstubAllEnvs();
   });
 
   it("qualifies tool names", () => {

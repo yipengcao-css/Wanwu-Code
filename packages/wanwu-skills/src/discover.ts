@@ -187,12 +187,26 @@ export function discoverSkills(
   return found.slice(0, opts?.limit ?? MAX_LIST);
 }
 
+const CATALOG_GROUP: Record<SkillSource, string> = {
+  pack: "技能包（~/.wanwu/skill-packs）",
+  user: "用户（~/.wanwu/skills）",
+  workspace: "工作区（.wanwu/skills）",
+  agents: "仓库（.agents/skills）",
+  file: "附件",
+};
+
 export function renderSkillCatalog(skills: SkillFile[]): string {
-  const pack = skills.filter((s) => s.source === "pack");
-  if (!pack.length) return "";
-  return pack
-    .map((s) => `- ${s.name} (\`${s.id}\`): ${s.description.slice(0, 200)}`)
-    .join("\n");
+  if (!skills.length) return "";
+  const lines: string[] = [];
+  for (const source of ["pack", "user", "workspace", "agents"] as const) {
+    const chunk = skills.filter((s) => s.source === source);
+    if (!chunk.length) continue;
+    lines.push(`### ${CATALOG_GROUP[source]}`);
+    for (const s of chunk) {
+      lines.push(`- ${s.name} (\`${s.id}\`): ${s.description.slice(0, 200)}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 export function renderSkillsForPrompt(skills: SkillFile[], opts?: { full?: boolean }): string {

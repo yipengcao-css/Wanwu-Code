@@ -5,6 +5,7 @@
 import * as readline from "node:readline";
 import type { ChatMessage } from "@wanwu/providers";
 import { loadWanwuConfig } from "@wanwu/config";
+import { applyWanwuAgentEnv } from "../agentEnv.js";
 import { ensureMcpRegistry } from "../mcp/registry.js";
 import { findWorkspaceRoot } from "../workspaceRoot.js";
 import { runPlanAsync, writePlanArtifact } from "../plan.js";
@@ -32,6 +33,7 @@ type SessionState = {
 };
 
 export function startNativeAcpStdioServer(): void {
+  applyWanwuAgentEnv();
   process.env.WANWU_ACP_STDIO = "1";
   const workspaceRoot = process.env.WANWU_WORKSPACE_ROOT?.trim() || findWorkspaceRoot();
   const { config } = loadWanwuConfig(workspaceRoot);

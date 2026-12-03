@@ -4,7 +4,12 @@
 > 明确排除：Cloud Agents、远程 VM、`docs/CLOUD.md`、云端计费/同步。  
 > 基线：`docs/CURSOR_PARITY_2026-09-15.md`（历史审计）+ 文内「仍未做」+ 本文件自验缺口。
 
-## 现状摘要（2026-10-29 · `cursor/ref-scm-628e`）
+### Harness slice（2026-12-02 · 已完成）
+
+1. **技能目录每轮可见** + 按需加载完整 SKILL（附加 / `[SKILLS]` / 任务匹配技能名）。
+2. **用户级 MCP**：`~/.wanwu/mcp.toml` 与 workspace MCP 合并（同名 workspace 覆盖）；CLI/扩展注入 `WANWU_SKILLS_ROOT`。
+
+## 现状摘要（2026-12-02 · `cursor/ref-scm-628e`）
 
 | 域 | 已接近 Cursor | 仍缺 / 半成品 |
 |---|---|---|

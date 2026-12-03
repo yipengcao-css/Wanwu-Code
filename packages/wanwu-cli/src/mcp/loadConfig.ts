@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { McpOAuthConfig, McpServerConfig, McpTransport } from "./types.js";
@@ -90,22 +91,71 @@ function parseMcpToml(text: string): McpServerConfig[] {
   return out;
 }
 
+function loadServersFromFile(path: string): McpServerConfig[] {
+  const text = readFileSync(path, "utf8");
+  return path.endsWith(".toml") ? parseMcpToml(text) : parseMcpJson(text);
+}
+
+function mergeServersByName(
+  base: McpServerConfig[],
+  overlay: McpServerConfig[],
+): McpServerConfig[] {
+  const map = new Map<string, McpServerConfig>();
+  for (const s of base) map.set(s.name, s);
+  for (const s of overlay) map.set(s.name, s);
+  return [...map.values()];
+}
+
+export function userMcpConfigCandidates(home = homedir()): string[] {
+  const wanwu = join(home, ".wanwu");
+  const dir = join(wanwu, "mcp.d");
+  const out = [join(wanwu, "mcp.toml"), join(wanwu, "mcp.json")];
+  try {
+    if (existsSync(dir)) {
+      for (const name of readdirSync(dir).sort()) {
+        if (name.endsWith(".toml") || name.endsWith(".json")) out.push(join(dir, name));
+      }
+    }
+  } catch {
+    /* skip */
+  }
+  return out;
+}
+
 export function mcpConfigCandidates(cwd: string): string[] {
   return [join(cwd, ".wanwu", "mcp.toml"), join(cwd, ".wanwu", "mcp.json"), join(cwd, ".mcp.json")];
 }
 
 /**
- * Load MCP server definitions from the first existing config file.
- * Later files are ignored (first-wins) to keep behavior predictable.
+ * Load MCP servers: merge user `~/.wanwu/mcp.*` then workspace configs (workspace overrides same name).
  */
-export function loadMcpServers(cwd: string): { servers: McpServerConfig[]; source?: string } {
+export function loadMcpServers(
+  cwd: string,
+  opts?: { home?: string },
+): { servers: McpServerConfig[]; source?: string; sources?: string[] } {
+  const home = opts?.home ?? homedir();
+  let servers: McpServerConfig[] = [];
+  const sources: string[] = [];
+  for (const path of userMcpConfigCandidates(home)) {
+    if (!existsSync(path)) continue;
+    servers = mergeServersByName(servers, loadServersFromFile(path));
+    sources.push(path);
+  }
   for (const path of mcpConfigCandidates(cwd)) {
     if (!existsSync(path)) continue;
-    const text = readFileSync(path, "utf8");
-    const servers = path.endsWith(".toml") ? parseMcpToml(text) : parseMcpJson(text);
-    return { servers, source: path };
+    servers = mergeServersByName(servers, loadServersFromFile(path));
+    sources.push(path);
+    return {
+      servers,
+      source: sources.join(" + "),
+      sources,
+    };
   }
-  return { servers: [] };
+  return {
+    servers,
+    source: sources.length ? sources.join(" + ") : undefined,
+    sources,
+  };
 }
 
 export function qualifyMcpTool(server: string, tool: string): string {
@@ -118,7 +168,6 @@ export function parseQualifiedMcpTool(
   name: string,
 ): { server: string; tool: string } | undefined {
   if (!name.startsWith("mcp__")) return undefined;
-  // server/tool may contain underscores; split on first __ after mcp__
   const rest = name.slice("mcp__".length);
   const idx = rest.indexOf("__");
   if (idx <= 0) return undefined;

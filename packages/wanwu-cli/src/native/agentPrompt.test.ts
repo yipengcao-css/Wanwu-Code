@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { parseEditorContext } from "./agentPrompt.js";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { buildSystem, parseEditorContext } from "./agentPrompt.js";
 
 describe("parseEditorContext", () => {
   it("extracts active file and open tabs", () => {
@@ -91,5 +94,37 @@ Around cursor (C:/foo/a.ts:16-64):
       endLine: 64,
       text: "40|const x = 1",
     });
+  });
+});
+
+describe("buildSystem skills", () => {
+  it("includes catalog every turn and full body when name is mentioned", () => {
+    const home = mkdtempSync(join(tmpdir(), "wanwu-sys-skills-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    const pack = join(home, ".wanwu", "skill-packs", "azure-ops", "kusto-adx");
+    mkdirSync(pack, { recursive: true });
+    writeFileSync(
+      join(pack, "SKILL.md"),
+      "---\nname: kusto-adx\ndescription: ADX ops\n---\n\nFull kusto skill body marker XYZ.\n",
+      "utf8",
+    );
+    const root = mkdtempSync(join(tmpdir(), "wanwu-sys-ws-"));
+    const sys = buildSystem(
+      {
+        workspaceRoot: root,
+        sessionId: "s1",
+        permissionMode: "ask",
+        mode: "agent",
+      },
+      "agent",
+      [],
+      { openTabs: [] },
+      "run kusto-adx probe",
+    );
+    expect(sys).toContain("Available skills");
+    expect(sys).toContain("kusto-adx");
+    expect(sys).toContain("Full kusto skill body marker XYZ");
+    vi.unstubAllEnvs();
   });
 });

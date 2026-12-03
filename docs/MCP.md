@@ -4,11 +4,17 @@ Wanwu 通过 **Model Context Protocol（stdio JSON-RPC）** 接入外部工具�
 
 ## 配置
 
-按 **first-wins** 读取第一个存在的文件：
+**合并** 用户级与工作区级配置（同名 server 以工作区为准）：
 
-1. `.wanwu/mcp.toml`
-2. `.wanwu/mcp.json`
-3. `.mcp.json`（Cursor 风格）
+1. `~/.wanwu/mcp.toml`
+2. `~/.wanwu/mcp.json`
+3. `~/.wanwu/mcp.d/*.toml` / `*.json`（按文件名排序，依次合并）
+4. 工作区第一个存在的文件（**first-wins 选文件**；其内容与用户级合并，同名覆盖）：
+   - `<cwd>/.wanwu/mcp.toml`
+   - `<cwd>/.wanwu/mcp.json`
+   - `<cwd>/.mcp.json`（Cursor 风格）
+
+Azure Kusto 示例：复制 skill 包内 `mcp.kusto.example.toml` → `~/.wanwu/mcp.toml`（`npx kusto-mcp`）。无需把 MCP 仅放在工作区。
 
 ### TOML
 
