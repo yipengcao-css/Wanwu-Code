@@ -97,6 +97,10 @@ export class McpRegistry {
     return this.tools.has(name);
   }
 
+  getTool(name: string): McpListedTool | undefined {
+    return this.tools.get(name);
+  }
+
   async readResource(uri: string): Promise<string> {
     const meta = this.resources.get(uri);
     if (!meta) {

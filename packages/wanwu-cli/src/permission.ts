@@ -64,6 +64,26 @@ export function assessToolCall(
   input: string,
   mode: PermissionMode = "ask",
 ): PermissionVerdict {
+  if (toolName.startsWith("mcp__")) {
+    // Full MCP policy is in gateToolCall + assessMcpToolCall (registry annotations).
+    if (mode === "accept-all") {
+      return {
+        allow: true,
+        risk: "high",
+        reason: "MCP tool (accept-all)",
+        requiresPrompt: false,
+      };
+    }
+    return {
+      allow: false,
+      risk: "high",
+      reason: "MCP tool requires registry-based assessment",
+      requiresPrompt: true,
+    };
+  }
+  if (toolName === "McpReadResource") {
+    return { allow: true, risk: "low", reason: "MCP resource read", requiresPrompt: false };
+  }
   const name = toolName.toLowerCase();
   if (name === "bash" || name === "shell" || name === "execute") {
     return assessBash(input, mode);
