@@ -21,10 +21,18 @@ export type McpServerConfig = {
   oauth?: McpOAuthConfig;
 };
 
+export type McpToolAnnotations = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
 export type McpTool = {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 };
 
 export type McpListedTool = McpTool & {

@@ -31,4 +31,10 @@ describe("permission matcher", () => {
     expect(v.allow).toBe(false);
     expect(v.requiresPrompt).toBe(true);
   });
+
+  it("does not default-allow unknown mcp tools", () => {
+    const v = assessToolCall("mcp__demo__run", "{}", "ask");
+    expect(v.allow).toBe(false);
+    expect(v.requiresPrompt).toBe(true);
+  });
 });

@@ -1,6 +1,8 @@
 import { randomInt } from "node:crypto";
 import type { PermissionMode } from "@wanwu/config";
 import { assessBash, assessToolCall, type PermissionVerdict } from "../permission.js";
+import { assessMcpReadResource, assessMcpToolCall } from "../mcp/policy.js";
+import { peekMcpRegistry } from "../mcp/registry.js";
 import { loadPermissionsFile, matchPermissionRule } from "../permissionsFile.js";
 import { runHooks } from "../hooks.js";
 import { send } from "./jsonRpcStdio.js";
@@ -114,7 +116,7 @@ function hasSessionAllow(sessionId: string | undefined, toolName: string, input:
  * - accept-edits / accept-all auto-allow per existing policy
  */
 export async function gateToolCall(
-  toolName: "Bash" | "Edit" | "Write" | "WebFetch" | "WebSearch" | "Browser",
+  toolName: string,
   input: string,
   permissionMode: PermissionMode,
   workspaceRoot?: string,
@@ -169,10 +171,17 @@ export async function gateToolCall(
     }
   }
 
-  const verdict =
-    toolName === "Bash"
-      ? assessBash(input, permissionMode)
-      : assessToolCall(toolName, input, permissionMode);
+  let verdict: PermissionVerdict;
+  if (toolName === "Bash") {
+    verdict = assessBash(input, permissionMode);
+  } else if (toolName === "McpReadResource") {
+    verdict = assessMcpReadResource(input, permissionMode);
+  } else if (toolName.startsWith("mcp__")) {
+    const meta = workspaceRoot ? peekMcpRegistry(workspaceRoot)?.getTool(toolName) : undefined;
+    verdict = assessMcpToolCall(toolName, meta, permissionMode);
+  } else {
+    verdict = assessToolCall(toolName, input, permissionMode);
+  }
 
   if (!verdict.allow && !verdict.requiresPrompt) {
     return denied(`Blocked by permission: ${verdict.reason}`);

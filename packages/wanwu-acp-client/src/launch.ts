@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { skillPackEnv } from "@wanwu/skills";
 
 export type BundledAcpLaunchPlan = {
   command: string;
@@ -48,6 +49,7 @@ export function resolveBundledAcpLaunch(opts: BundledAcpLaunchOptions): BundledA
   const exists = opts.existsSync ?? existsSync;
   const workspaceRoot = opts.workspaceRoot;
   const version = env.WANWU_CLI_VERSION?.trim() || "1.0.0-beta";
+  const skillEnv = skillPackEnv();
 
   const override = env.WANWU_ACP_COMMAND?.trim();
   if (override) {
@@ -55,7 +57,7 @@ export function resolveBundledAcpLaunch(opts: BundledAcpLaunchOptions): BundledA
     return {
       command: parts[0]!,
       args: parts.slice(1),
-      env: { WANWU_WORKSPACE_ROOT: workspaceRoot },
+      env: { ...skillEnv, WANWU_WORKSPACE_ROOT: workspaceRoot },
       spawnCwd: workspaceRoot,
       backend: "env:WANWU_ACP_COMMAND",
     };
@@ -85,6 +87,7 @@ export function resolveBundledAcpLaunch(opts: BundledAcpLaunchOptions): BundledA
           command: opts.execPath,
           args: [file, "--wanwu-internal-acp"],
           env: {
+            ...skillEnv,
             ...(opts.electronAsNode ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
             WANWU_WORKSPACE_ROOT: workspaceRoot,
             WANWU_INTERNAL_ACP: "1",
@@ -98,6 +101,7 @@ export function resolveBundledAcpLaunch(opts: BundledAcpLaunchOptions): BundledA
         command: file,
         args: ["--wanwu-internal-acp"],
         env: {
+          ...skillEnv,
           WANWU_WORKSPACE_ROOT: workspaceRoot,
           WANWU_INTERNAL_ACP: "1",
           WANWU_ACP_BACKEND: `${backendPrefix}-bin`,
@@ -116,6 +120,7 @@ export function resolveBundledAcpLaunch(opts: BundledAcpLaunchOptions): BundledA
         command: opts.execPath,
         args: [tsx, entry, "acp"],
         env: {
+          ...skillEnv,
           WANWU_WORKSPACE_ROOT: workspaceRoot,
           WANWU_INTERNAL_ACP: "1",
           WANWU_ACP_BACKEND: "wanwu-native:tsx-dev",

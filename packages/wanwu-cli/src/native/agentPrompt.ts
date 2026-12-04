@@ -3,7 +3,7 @@ import type { WanwuMode } from "@wanwu/config";
 import { discoverMemory } from "../memory.js";
 import { peekMcpRegistry } from "../mcp/registry.js";
 import { discoverRules, renderRulesForPrompt } from "../rules.js";
-import { renderSkillsForPrompt, resolvePromptSkills, type SkillFile } from "../skills.js";
+import { buildSkillCatalog, renderSkillsForPrompt, resolvePromptSkills, type SkillFile } from "../skills.js";
 import type { AgentContext } from "./agentLoop.js";
 
 export interface EditorSelection {
@@ -65,7 +65,7 @@ export function parseEditorContext(prompt: string): EditorContext {
     }
   }
 
-  const cursorHead = body.match(/Cursor:\s*(.+):(\d+):(\d+)\s*$/m);
+  const cursorHead = body.match(/(?:Caret|Cursor):\s*(.+):(\d+):(\d+)\s*$/m);
   let cursor: EditorCursor | undefined;
   if (cursorHead) {
     cursor = {
@@ -128,8 +128,9 @@ export function buildSystem(
     ?.listResources()
     .slice(0, 20)
     .map((r) => `${r.uri}${r.name ? ` (${r.name})` : ""}`);
+  const skillCatalog = buildSkillCatalog(ctx.workspaceRoot);
   const skillFiles = selectedSkills ?? resolvePromptSkills(ctx.workspaceRoot, prompt);
-  const skills = renderSkillsForPrompt(skillFiles);
+  const skills = renderSkillsForPrompt(skillFiles, { full: true });
   const rules = renderRulesForPrompt(discoverRules(ctx.workspaceRoot), [
     ...activeFiles,
     ...editor.openTabs,
@@ -158,7 +159,7 @@ export function buildSystem(
     const where = editor.cursor.path
       ? `${editor.cursor.path}:${editor.cursor.line}:${editor.cursor.column}`
       : `${editor.cursor.line}:${editor.cursor.column}`;
-    editorLines.push(`Cursor: ${where}`);
+    editorLines.push(`Caret: ${where}`);
     if (!editor.selection?.text && editor.cursor.text) {
       editorLines.push("Code around the cursor:");
       editorLines.push(editor.cursor.text.slice(0, 3500));
@@ -185,7 +186,7 @@ export function buildSystem(
             : "Agent mode: you may Edit/Write/Bash when needed (permissions still apply). User can undo this turn via checkpoint.";
 
   return [
-    "You are Wanwu, a local coding agent (Cursor-style). Use tools for workspace facts; do not guess file contents.",
+    "You are Wanwu, a local coding agent for Wanwu-Code. Use tools for workspace facts; do not guess file contents.",
     [
       "Exploration: ListDir for a folder, then Read/Glob/Grep. A codebase index snippet may already be in this prompt; still call SearchCodebase when you need a deeper lookup.",
       "Read large files with offset/limit. Issue independent Reads/Greps together when useful.",
@@ -206,8 +207,11 @@ export function buildSystem(
     mcpResources?.length
       ? `MCP resources (use McpReadResource with uri): ${mcpResources.join(", ")}`
       : "",
+    skillCatalog
+      ? `Available skills (catalog only — attach via UI or [SKILLS=id], or mention the skill name to load full instructions):\n${skillCatalog}`
+      : "",
     skills
-      ? `Attached skills (read and apply at the start of every task, in order):\n${skills}`
+      ? `Loaded skills (full instructions — apply this turn):\n${skills}`
       : "",
     rules ? `Project rules:\n${rules}` : "",
     memory ? `Project memory:\n${memory}` : "",

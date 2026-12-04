@@ -143,10 +143,12 @@ export async function runLlmAgentLoop(
   };
 
   await ensureMcpRegistry(ctx.workspaceRoot);
-  const tools = toolsForMode(mode, [
-    ...WANWU_TOOL_SPECS,
-    ...(peekMcpRegistry(ctx.workspaceRoot)?.listToolSpecs() ?? []),
-  ]);
+  const mcpReg = peekMcpRegistry(ctx.workspaceRoot);
+  const tools = toolsForMode(
+    mode,
+    [...WANWU_TOOL_SPECS, ...(mcpReg?.listToolSpecs() ?? [])],
+    mcpReg ? (n) => mcpReg.getTool(n) : undefined,
+  );
 
   const prior = tailHistory(opts?.history ?? [], MAX_HISTORY_MESSAGES);
 

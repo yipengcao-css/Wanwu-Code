@@ -30,7 +30,19 @@ describe("modeTools", () => {
     expect(names).not.toContain("Debug");
     expect(hiddenToolsForMode("agent")).toEqual(new Set(["Debug"]));
     expect(isToolAllowedInMode("agent", "Edit")).toBe(true);
-    expect(isToolAllowedInMode("ask", "mcp__demo__search")).toBe(true);
+    expect(isToolAllowedInMode("ask", "mcp__demo__search")).toBe(false);
+    expect(isToolAllowedInMode("ask", "McpReadResource")).toBe(true);
+    const lookup = (n: string) =>
+      n === "mcp__demo__search"
+        ? {
+            name: "search",
+            qualifiedName: n,
+            server: "demo",
+            annotations: { readOnlyHint: true },
+          }
+        : undefined;
+    expect(isToolAllowedInMode("ask", "mcp__demo__search", lookup)).toBe(true);
+    expect(isToolAllowedInMode("plan", "mcp__demo__echo", lookup)).toBe(false);
   });
 
   it("exposes Debug and writes in debug mode, hides Task", () => {

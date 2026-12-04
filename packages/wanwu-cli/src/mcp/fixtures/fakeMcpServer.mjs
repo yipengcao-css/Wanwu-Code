@@ -14,6 +14,15 @@ const tools = [
       required: ["message"],
     },
   },
+  {
+    name: "search",
+    description: "Read-only search fixture",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: { q: { type: "string" } },
+    },
+  },
 ];
 
 function write(msg) {
@@ -77,6 +86,16 @@ rl.on("line", (line) => {
   if (method === "tools/call") {
     const name = params?.name;
     const args = params?.arguments ?? {};
+    if (name === "search") {
+      write({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: `search:${String(args.q ?? "")}` }],
+        },
+      });
+      return;
+    }
     if (name !== "echo") {
       write({
         jsonrpc: "2.0",

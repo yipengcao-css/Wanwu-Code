@@ -1,0 +1,7 @@
+[mcp.servers.kusto-mcp]
+command = "npx"
+args = ["-y", "kusto-mcp"]
+env = { KUSTO_AUTH_METHOD = "azure-cli" }
+
+# Copy this file to ~/.wanwu/mcp.toml. Per-query cluster URLs come from
+# $WANWU_SKILLS_ROOT/_shared/clusters.json (initialize in skill steps).

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   discoverSkills,
   parseAttachedSkillIds,
@@ -29,7 +29,7 @@ describe("skills", () => {
     seedWorkspace(root);
     const skills = discoverSkills(root, { userHome: join(root, "no-home") });
     expect(skills.map((s) => s.id).sort()).toEqual(["agents/frontend-design", "workspace/review"]);
-    expect(skills.find((s) => s.id === "workspace/review")?.summary).toContain("Review");
+    expect(skills.find((s) => s.id === "workspace/review")?.summary.length).toBeGreaterThan(0);
   });
 
   it("selects by id or short name", () => {
@@ -42,14 +42,27 @@ describe("skills", () => {
     ]);
   });
 
-  it("parses [SKILLS=] and defaults to workspace-only", () => {
+  it("parses [SKILLS=] and loads matched names without auto workspace", () => {
     const root = mkdtempSync(join(tmpdir(), "wanwu-skills-prompt-"));
     seedWorkspace(root);
+    const home = mkdtempSync(join(tmpdir(), "wanwu-skills-home-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    const packDir = join(home, ".wanwu", "skill-packs", "azure-ops", "kusto-adx");
+    mkdirSync(packDir, { recursive: true });
+    writeFileSync(
+      join(packDir, "SKILL.md"),
+      "---\nname: kusto-adx\ndescription: Kusto ADX helper\n---\n\n# kusto\n",
+      "utf8",
+    );
     expect(parseAttachedSkillIds("hello")).toBeUndefined();
     expect(parseAttachedSkillIds("[SKILLS=frontend-design]\nhello")).toEqual(["frontend-design"]);
     expect(parseAttachedSkillIds("[SKILLS=]\nhello")).toEqual([]);
     const def = resolvePromptSkills(root, "plain task");
-    expect(def.map((s) => s.id)).toEqual(["workspace/review"]);
+    expect(def).toEqual([]);
+    const matched = resolvePromptSkills(root, "please use kusto-adx for the cluster");
+    expect(matched.some((s) => s.name === "kusto-adx")).toBe(true);
+    vi.unstubAllEnvs();
     const picked = resolvePromptSkills(root, "[SKILLS=frontend-design]\nplain");
     expect(picked.map((s) => s.id)).toEqual(["agents/frontend-design"]);
   });
@@ -63,6 +76,7 @@ describe("skills", () => {
         source: "workspace",
         preview: "do a",
         summary: "do a",
+        description: "do a",
       },
     ]);
     expect(text).toContain("# Skill: a (workspace/a)");
@@ -87,8 +101,8 @@ describe("skills", () => {
     expect(stripSkillTags(prompt)).toBe("hello");
     mkdirSync(join(root, ".wanwu", "skills"), { recursive: true });
     writeFileSync(join(root, ".wanwu", "skills", "review.md"), "# Review\nCheck edge cases.", "utf8");
-    const ignored = resolvePromptSkills(root, "[SKILLFILE=notes.md]\nhello");
-    expect(ignored.map((s) => s.id)).toEqual(["workspace/review"]);
+    const ignored = resolvePromptSkills(root, `[SKILLFILE=${file}]\nhello`);
+    expect(ignored.map((s) => s.id)).toEqual(["file/notes"]);
   });
 
   it("returns empty when no skills dir", () => {

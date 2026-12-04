@@ -71,7 +71,7 @@ describe("McpRegistry + dispatch", () => {
       {
         workspaceRoot,
         sessionId: "s1",
-        permissionMode: "ask",
+        permissionMode: "accept-all",
         mode: "agent",
       },
       "agent",
@@ -80,5 +80,47 @@ describe("McpRegistry + dispatch", () => {
     );
     expect(result.ok).toBe(true);
     expect(result.text).toBe("via-dispatch");
+  });
+
+  it("blocks unannotated MCP in plan mode", async () => {
+    const workspaceRoot = `/tmp/wanwu-mcp-plan-${Date.now()}`;
+    roots.push(workspaceRoot);
+    await ensureMcpRegistry(workspaceRoot, {
+      servers: [{ name: "fake", command: "node", args: [fixtureServer] }],
+    });
+    const result = await dispatchTool(
+      {
+        workspaceRoot,
+        sessionId: "s-plan",
+        permissionMode: "accept-all",
+        mode: "plan",
+      },
+      "plan",
+      "mcp__fake__echo",
+      JSON.stringify({ message: "nope" }),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/blocked in mode=plan/i);
+  });
+
+  it("allows readOnlyHint MCP in ask mode", async () => {
+    const workspaceRoot = `/tmp/wanwu-mcp-ro-${Date.now()}`;
+    roots.push(workspaceRoot);
+    await ensureMcpRegistry(workspaceRoot, {
+      servers: [{ name: "fake", command: "node", args: [fixtureServer] }],
+    });
+    const result = await dispatchTool(
+      {
+        workspaceRoot,
+        sessionId: "s-ro",
+        permissionMode: "accept-all",
+        mode: "ask",
+      },
+      "ask",
+      "mcp__fake__search",
+      JSON.stringify({ q: "hooks" }),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.text).toBe("search:hooks");
   });
 });

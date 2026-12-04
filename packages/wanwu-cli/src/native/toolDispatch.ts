@@ -3,7 +3,9 @@ import { completeChat } from "@wanwu/providers";
 import type { WanwuMode } from "@wanwu/config";
 import { runHooks } from "../hooks.js";
 import { parseQualifiedMcpTool } from "../mcp/loadConfig.js";
+import { isMcpBlockedInMode, mcpArgsSummary } from "../mcp/policy.js";
 import { peekMcpRegistry } from "../mcp/registry.js";
+import { isToolAllowedInMode } from "./modeTools.js";
 import { assessToolCall } from "../permission.js";
 import type { AgentContext } from "./agentLoop.js";
 import { gateToolCall } from "./permissions.js";
@@ -141,6 +143,7 @@ const READONLY_BASH =
 
 async function dispatchMcp(
   ctx: AgentContext,
+  mode: WanwuMode,
   name: string,
   args: Record<string, unknown>,
 ): Promise<ToolResult> {
@@ -155,6 +158,26 @@ async function dispatchMcp(
       title: name,
       text: `MCP tool not available (server not started or unknown): ${name}`,
     };
+  }
+  const meta = reg.getTool(name);
+  if (!isToolAllowedInMode(mode, name, (n) => reg.getTool(n))) {
+    return {
+      ok: false,
+      title: name,
+      text: isMcpBlockedInMode(mode, meta)
+        ? `MCP tool blocked in mode=${mode} (read-only MCP allowed in Ask/Plan/Verify)`
+        : `MCP tool blocked in mode=${mode}`,
+    };
+  }
+  const gate = await gateToolCall(
+    name,
+    mcpArgsSummary(args),
+    ctx.permissionMode,
+    ctx.workspaceRoot,
+    ctx.sessionId,
+  );
+  if (!gate.allow) {
+    return { ok: false, title: name, text: gate.text ?? "MCP tool denied" };
   }
   try {
     const text = await reg.callTool(name, args);
@@ -187,8 +210,7 @@ export async function dispatchTool(
       return { ok: false, title: name, text: blocked };
     }
     if (name.startsWith("mcp__")) {
-      // MCP servers are user-configured RCE surface — always gated by hooks above.
-      return dispatchMcp(ctx, name, args);
+      return dispatchMcp(ctx, mode, name, args);
     }
     switch (name) {
       case "Read": {
@@ -418,6 +440,23 @@ export async function dispatchTool(
         const reg = peekMcpRegistry(ctx.workspaceRoot);
         if (!uri) return { ok: false, title: "McpReadResource", text: "uri required" };
         if (!reg) return { ok: false, title: "McpReadResource", text: "MCP not started" };
+        if (!isToolAllowedInMode(mode, "McpReadResource")) {
+          return {
+            ok: false,
+            title: "McpReadResource",
+            text: `McpReadResource blocked in mode=${mode}`,
+          };
+        }
+        const gate = await gateToolCall(
+          "McpReadResource",
+          uri,
+          ctx.permissionMode,
+          ctx.workspaceRoot,
+          ctx.sessionId,
+        );
+        if (!gate.allow) {
+          return { ok: false, title: "McpReadResource", text: gate.text ?? "McpReadResource denied" };
+        }
         try {
           const text = await reg.readResource(uri);
           return { ok: true, title: "McpReadResource", text };
