@@ -509,6 +509,7 @@ export function AgentStudio(props: {
   const prevRootRef = useRef<string | null>(null);
   const renamedRootRef = useRef<string | null>(null);
   const autoCreatedRootRef = useRef<string | null>(null);
+  const ensuringDesktopRef = useRef(false);
   const workspaceClearedRef = useRef(false);
 
   useEffect(() => {
@@ -533,7 +534,7 @@ export function AgentStudio(props: {
       prevRootRef.current = next;
       return;
     }
-    if (autoCreatedRootRef.current && autoCreatedRootRef.current === next) {
+    if (ensuringDesktopRef.current || (autoCreatedRootRef.current && autoCreatedRootRef.current === next)) {
       autoCreatedRootRef.current = null;
       prevRootRef.current = next;
       return;
@@ -860,6 +861,7 @@ export function AgentStudio(props: {
   }
 
   async function ensureDesktopWorkspace(prompt: string): Promise<string | null> {
+    ensuringDesktopRef.current = true;
     try {
       const ensured = await window.wanwu.workspace.ensureDesktop(prompt);
       workspaceClearedRef.current = false;
@@ -878,6 +880,8 @@ export function AgentStudio(props: {
       patchActive((prev) => [...prev, { kind: "error", text: `无法在桌面创建工作区：${message}` }]);
       props.onStatus(`错误 · ${message}`);
       return null;
+    } finally {
+      ensuringDesktopRef.current = false;
     }
   }
 

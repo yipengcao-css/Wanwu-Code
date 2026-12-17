@@ -261,10 +261,9 @@ export function registerAcpIpc(
       let activeId = boundId;
       sessionId = activeId;
       const send = async (): Promise<unknown> => {
-        if (!client || !activeId) throw new Error("ACP not ready");
-        if (!liveSessions.has(activeId)) {
-          const rebound = await bindSession(root, getWin, activeId, true);
-          if (!rebound) throw new Error("ACP not ready");
+        if (!client || !activeId || !liveSessions.has(activeId)) {
+          const rebound = await ensureClient(root, getWin, activeId, { fallbackNew: true });
+          if (!client || !rebound) throw new Error("ACP not ready");
           activeId = rebound;
           sessionId = activeId;
         }
@@ -284,7 +283,7 @@ export function registerAcpIpc(
             const message = err instanceof Error ? err.message : String(err);
             if (!isUnknownSessionError(message) || !activeId) throw err;
             liveSessions.delete(activeId);
-            const recovered = await bindSession(root, getWin, activeId, true);
+            const recovered = await ensureClient(root, getWin, activeId, { fallbackNew: true });
             if (!recovered) throw err;
             activeId = recovered;
             sessionId = activeId;

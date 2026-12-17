@@ -41,7 +41,15 @@ type SessionState = {
   workflow: WorkflowMachine;
 };
 
+let stdioServerStarted = false;
+
 export function startNativeAcpStdioServer(): void {
+  // Never attach two readline/session-map instances to the same process.stdin.
+  // Duplicate servers mint divergent sessionIds and reject each other's session/prompt with "unknown session".
+  if (stdioServerStarted) {
+    return;
+  }
+  stdioServerStarted = true;
   applyWanwuAgentEnv();
   process.env.WANWU_ACP_STDIO = "1";
   const workspaceRoot = process.env.WANWU_WORKSPACE_ROOT?.trim() || findWorkspaceRoot();
@@ -419,10 +427,12 @@ export function startNativeAcpStdioServer(): void {
   );
 }
 
-const isMain =
+// Only auto-start when acpServer is executed directly (e.g. `tsx src/native/acpServer.ts`).
+// Bundled/CLI entrypoints (`index.ts --wanwu-internal-acp`, `acpBridge.ts`) invoke startNativeAcpStdioServer() explicitly.
+const isDirectEntry =
   typeof process.argv[1] === "string" &&
-  (process.argv[1].includes("acpServer") || process.env.WANWU_INTERNAL_ACP === "1");
+  /(?:^|[\\/])acpServer\.(?:[cm]?[jt]s)$/.test(process.argv[1]);
 
-if (isMain || process.argv.includes("--wanwu-internal-acp")) {
+if (isDirectEntry) {
   startNativeAcpStdioServer();
 }

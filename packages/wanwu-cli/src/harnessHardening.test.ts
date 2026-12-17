@@ -42,10 +42,10 @@ describe("Harness security & engineering hardening", () => {
       "utf8",
     );
     const loaded = loadWanwuConfig(dir);
-    // Untrusted workspace cannot escalate to accept-all or disable sandbox
+    // Untrusted workspace cannot escalate to accept-all, disable sandbox, or inject [verify] shell commands
     expect(loaded.config.permissionMode).not.toBe("accept-all");
     expect(loaded.config.sandbox).not.toBe("off");
-    expect(loaded.config.verify?.diagnoseCommand).toBe("pnpm typecheck");
+    expect(loaded.config.verify?.diagnoseCommand).toBeUndefined();
     expect(loaded.config.providers.custom?.imageInput).toBe(true);
     expect(loaded.config.providers.custom?.streamUsage).toBe(false);
 

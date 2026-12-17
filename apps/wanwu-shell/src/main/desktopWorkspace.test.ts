@@ -17,6 +17,8 @@ import {
 
 assert.equal(slugTaskName("[MODE=agent] 修登录页 bug"), "修登录页-bug");
 assert.equal(slugTaskName("fix: a/b:c"), "fix-abc");
+assert.equal(slugTaskName("打开浏览器。"), "打开浏览器");
+assert.equal(slugTaskName("fix bug..."), "fix-bug");
 assert.equal(slugTaskName("   "), "task");
 
 // Ticket extraction & normalization

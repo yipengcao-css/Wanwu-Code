@@ -27,7 +27,8 @@ export function slugTaskName(prompt: string): string {
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "")
-    .slice(0, 40);
+    .slice(0, 40)
+    .replace(/[.。!！?？,，;；\- ]+$/g, "");
   return slug || "task";
 }
 
