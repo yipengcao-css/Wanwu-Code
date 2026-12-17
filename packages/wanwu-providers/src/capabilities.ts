@@ -1,4 +1,4 @@
-import type { ProviderId } from "@wanwu/config";
+import type { ProviderConfig, ProviderId } from "@wanwu/config";
 import type { ContentPart } from "./content.js";
 import { hasImages } from "./content.js";
 import { ProviderError } from "./types.js";
@@ -54,21 +54,31 @@ const DEFAULTS: Record<ProviderId, ProviderCapabilities> = {
 export function getProviderCapabilities(
   providerId: ProviderId,
   _model?: string,
+  providerConfig?: ProviderConfig,
 ): ProviderCapabilities {
-  return DEFAULTS[providerId] ?? DEFAULTS.custom;
+  const base = DEFAULTS[providerId] ?? DEFAULTS.custom;
+  if (typeof providerConfig?.imageInput === "boolean") {
+    return {
+      ...base,
+      imageInput: providerConfig.imageInput,
+      imageInputModes: providerConfig.imageInput ? ["base64", "url"] : [],
+    };
+  }
+  return base;
 }
 
 export function assertMediaSupported(
   providerId: ProviderId,
   parts: ContentPart[],
   model?: string,
+  providerConfig?: ProviderConfig,
 ): void {
-  const caps = getProviderCapabilities(providerId, model);
+  const caps = getProviderCapabilities(providerId, model, providerConfig);
   if (hasImages(parts) && !caps.imageInput) {
     throw new ProviderError({
       code: "bad_request",
       message: `provider ${providerId} does not support image input`,
-      hint: "Remove images or switch to a vision-capable provider/model.",
+      hint: "Remove images, switch to a vision-capable provider, or set image_input = true under [providers.<id>].",
       provider: providerId,
     });
   }

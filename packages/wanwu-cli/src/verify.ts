@@ -1,10 +1,25 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { completeChat, hasProviderCredentials } from "@wanwu/providers";
 import { loadWanwuConfig } from "@wanwu/config";
 import { WorkflowMachine } from "@wanwu/workflow";
+import { minimalBashEnv } from "./native/tools.js";
 import { findWorkspaceRoot } from "./workspaceRoot.js";
+
+function readPackageScripts(cwd: string): Record<string, string> | undefined {
+  const pkgPath = join(cwd, "package.json");
+  if (!existsSync(pkgPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: unknown };
+    if (parsed.scripts && typeof parsed.scripts === "object") {
+      return parsed.scripts as Record<string, string>;
+    }
+  } catch {
+    /* ignore invalid package.json */
+  }
+  return undefined;
+}
 
 export interface VerifyResult {
   code: number;
@@ -16,16 +31,29 @@ export interface VerifyResult {
 
 export type VerifyStep = [string, string[]];
 
-/** Detect project type and return appropriate verify steps. */
+/** Detect project type and return appropriate verify steps (honors [verify].verify_commands). */
 export function detectVerifySteps(cwd: string): VerifyStep[] {
+  try {
+    const configured = loadWanwuConfig(cwd).config.verify?.verifyCommands;
+    if (configured?.length) {
+      const parsed = configured
+        .map((cmd) => cmd.trim().split(/\s+/).filter(Boolean))
+        .filter((parts) => parts.length > 0)
+        .map(([bin, ...args]): VerifyStep => [bin!, args]);
+      if (parsed.length) return parsed;
+    }
+  } catch {
+    /* fall through to project auto-detection */
+  }
   const has = (p: string) => existsSync(join(cwd, p));
+  const scripts = readPackageScripts(cwd);
 
   if (has("pnpm-lock.yaml") || has("pnpm-workspace.yaml")) {
-    return [
-      ["pnpm", ["typecheck"]],
-      ["pnpm", ["test"]],
-      ["pnpm", ["lint"]],
-    ];
+    const steps: VerifyStep[] = [];
+    if (!scripts || scripts.typecheck) steps.push(["pnpm", ["typecheck"]]);
+    if (!scripts || scripts.test) steps.push(["pnpm", ["test"]]);
+    if (!scripts || scripts.lint) steps.push(["pnpm", ["lint"]]);
+    if (steps.length) return steps;
   }
   if (has("package-lock.json") || has("npm-shrinkwrap.json")) {
     return [
@@ -70,7 +98,7 @@ export function detectVerifySteps(cwd: string): VerifyStep[] {
   }
 
   // Fallback: no recognized project type
-  return [["echo", ["no recognized project type; skipping verify"]]];
+  return [];
 }
 
 export function runVerify(
@@ -96,10 +124,20 @@ export function runVerifyDetailed(
 
   emit(`[wanwu verify] workflow → ${wf.state} (isolated checker)`);
   const steps = detectVerifySteps(cwd);
+  if (steps.length === 0) {
+    emit("[wanwu verify] no recognized project type; skipping verify");
+  }
 
+  const cleanEnv = minimalBashEnv(process.env);
   for (const [cmd, args] of steps) {
     emit(`[wanwu verify] $ ${cmd} ${args.join(" ")}`);
-    const result = spawnSync(cmd, args, { cwd, encoding: "utf8", env: process.env });
+    const result = spawnSync(cmd, args, {
+      cwd,
+      encoding: "utf8",
+      env: cleanEnv,
+      shell: process.platform === "win32",
+      windowsHide: true,
+    });
     if (result.stdout) {
       lines.push(result.stdout);
       if (!quiet) process.stdout.write(result.stdout);
@@ -134,11 +172,19 @@ export async function runVerifyWithReview(
     return base;
   }
 
-  const diff = spawnSync("git", ["diff", "--stat", "HEAD"], {
+  const diffStat = spawnSync("git", ["diff", "--stat", "HEAD"], {
     cwd,
     encoding: "utf8",
+    windowsHide: true,
   });
-  const diffText = `${diff.stdout ?? ""}\n${diff.stderr ?? ""}`.trim().slice(0, 4000);
+  const diffPatch = spawnSync("git", ["diff", "HEAD"], {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 2 * 1024 * 1024,
+    windowsHide: true,
+  });
+  const statText = `${diffStat.stdout ?? ""}\n${diffStat.stderr ?? ""}`.trim().slice(0, 2000);
+  const patchText = (diffPatch.stdout ?? "").trim().slice(0, 6000);
 
   try {
     const res = await completeChat({
@@ -148,12 +194,12 @@ export async function runVerifyWithReview(
           {
             role: "system",
             content:
-              "You are Wanwu Verify, an independent reviewer. Given the gate log and diff stat, " +
+              "You are Wanwu Verify, an independent reviewer. Given the gate log, diff stat, and actual patch diff, " +
               "reply in Chinese with: 结论（通过/不通过）+ 主要风险 + 建议。Be concise.",
           },
           {
             role: "user",
-            content: `Verify exit=${base.code}\n\nLog:\n${base.log.slice(-3000)}\n\nDiff stat:\n${diffText || "(no diff)"}`,
+            content: `Verify exit=${base.code}\n\nLog:\n${base.log.slice(-3000)}\n\nDiff stat:\n${statText || "(no diff)"}\n\nDiff patch:\n${patchText || "(empty patch)"}`,
           },
         ],
         temperature: 0.1,

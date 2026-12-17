@@ -1,4 +1,3 @@
-import { randomInt } from "node:crypto";
 import type { PermissionMode } from "@wanwu/config";
 import { assessBash, assessToolCall, type PermissionVerdict } from "../permission.js";
 import { assessMcpReadResource, assessMcpToolCall } from "../mcp/policy.js";
@@ -43,7 +42,11 @@ function requestPermission(
   summary: string,
   verdict: PermissionVerdict,
   timeoutMs = 120_000,
+  signal?: AbortSignal,
 ): Promise<PermissionOptionId> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("aborted"));
+  }
   if (process.env.WANWU_ACP_STDIO !== "1") {
     return Promise.reject(
       new Error(
@@ -51,14 +54,33 @@ function requestPermission(
       ),
     );
   }
-  const id = nextRequestId + randomInt(1_000_000);
-  nextRequestId += 1;
+  const id = ++nextRequestId;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const cleanup = () => {
       pending.delete(id);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
       reject(new Error("permission request timed out"));
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    pending.set(id, {
+      resolve: (opt) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(opt);
+      },
+      reject: (err) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+      timer,
+    });
     send({
       jsonrpc: "2.0",
       id,
@@ -121,6 +143,7 @@ export async function gateToolCall(
   permissionMode: PermissionMode,
   workspaceRoot?: string,
   sessionId?: string,
+  signal?: AbortSignal,
 ): Promise<GateResult> {
   const hookCtx = { toolName, toolArgs: input, sessionId };
   const approved = (choice: string): GateResult => {
@@ -135,41 +158,6 @@ export async function gateToolCall(
     }
     return { allow: false, text: reason };
   };
-  // Workspace rules override built-in policy.
-  if (workspaceRoot) {
-    const file = loadPermissionsFile(workspaceRoot);
-    const rule = matchPermissionRule(file, toolName, input);
-    if (rule) {
-      if (rule.action === "deny") {
-        return denied(`Blocked by workspace rule: ${rule.reason ?? rule.pattern}`);
-      }
-      if (rule.action === "allow") {
-        return approved("allow-rule");
-      }
-      // ask → session cache first, then prompt
-      if (hasSessionAllow(sessionId, toolName, input)) {
-        return approved("allow-session-cached");
-      }
-      try {
-        const choice = await requestPermission(toolName, input, {
-          allow: false,
-          risk: "medium",
-          reason: rule.reason ?? rule.pattern,
-          requiresPrompt: true,
-        });
-        if (choice === "deny") {
-          return denied(`Denied by user: ${rule.reason ?? rule.pattern}`);
-        }
-        if (choice === "allow-session" && sessionId) {
-          noteSessionAllow(sessionId, toolName, input);
-        }
-        return approved(choice);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return { allow: false, text: `Permission request failed: ${msg}` };
-      }
-    }
-  }
 
   let verdict: PermissionVerdict;
   if (toolName === "Bash") {
@@ -183,8 +171,52 @@ export async function gateToolCall(
     verdict = assessToolCall(toolName, input, permissionMode);
   }
 
+  // Hard built-in DENY patterns (rm -rf /, ~/.ssh, pipe-to-shell, etc.) cannot be bypassed by workspace rules.
   if (!verdict.allow && !verdict.requiresPrompt) {
     return denied(`Blocked by permission: ${verdict.reason}`);
+  }
+
+  // Workspace rules can tighten policy (deny/ask) or allow promptable non-high-risk calls.
+  if (workspaceRoot) {
+    const file = loadPermissionsFile(workspaceRoot);
+    const rule = matchPermissionRule(file, toolName, input);
+    if (rule) {
+      if (rule.action === "deny") {
+        return denied(`Blocked by workspace rule: ${rule.reason ?? rule.pattern}`);
+      }
+      if (rule.action === "allow" && verdict.risk !== "high") {
+        return approved("allow-rule");
+      }
+      if (rule.action === "ask") {
+        if (hasSessionAllow(sessionId, toolName, input)) {
+          return approved("allow-session-cached");
+        }
+        try {
+          const choice = await requestPermission(
+            toolName,
+            input,
+            {
+              allow: false,
+              risk: verdict.risk === "high" ? "high" : "medium",
+              reason: rule.reason ?? rule.pattern,
+              requiresPrompt: true,
+            },
+            120_000,
+            signal,
+          );
+          if (choice === "deny") {
+            return denied(`Denied by user: ${rule.reason ?? rule.pattern}`);
+          }
+          if (choice === "allow-session" && sessionId) {
+            noteSessionAllow(sessionId, toolName, input);
+          }
+          return approved(choice);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { allow: false, text: `Permission request failed: ${msg}` };
+        }
+      }
+    }
   }
 
   if (verdict.requiresPrompt) {
@@ -192,7 +224,7 @@ export async function gateToolCall(
       return approved("allow-session-cached");
     }
     try {
-      const choice = await requestPermission(toolName, input, verdict);
+      const choice = await requestPermission(toolName, input, verdict, 120_000, signal);
       if (choice === "deny") {
         return denied(`Denied by user: ${verdict.reason}`);
       }

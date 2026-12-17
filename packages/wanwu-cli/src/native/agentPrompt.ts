@@ -99,6 +99,39 @@ export function parseEditorContext(prompt: string): EditorContext {
   };
 }
 
+export function formatEditorContext(editor: EditorContext): string {
+  const editorLines: string[] = [];
+  if (editor.activePath) editorLines.push(`Active file: ${editor.activePath}`);
+  if (editor.openTabs.length) editorLines.push(`Open editors: ${editor.openTabs.join(", ")}`);
+  if (editor.recentFiles?.length) {
+    editorLines.push(`Recently viewed: ${editor.recentFiles.join(", ")}`);
+  }
+  if (editor.selection?.text) {
+    const loc =
+      editor.selection.path != null
+        ? `${editor.selection.path}${
+            editor.selection.startLine != null
+              ? `:${editor.selection.startLine}-${editor.selection.endLine ?? editor.selection.startLine}`
+              : ""
+          }`
+        : "";
+    editorLines.push(`Current selection${loc ? ` (${loc})` : ""}:`);
+    editorLines.push(editor.selection.text.slice(0, 4000));
+  }
+  if (editor.cursor) {
+    const where = editor.cursor.path
+      ? `${editor.cursor.path}:${editor.cursor.line}:${editor.cursor.column}`
+      : `${editor.cursor.line}:${editor.cursor.column}`;
+    editorLines.push(`Caret: ${where}`);
+    if (!editor.selection?.text && editor.cursor.text) {
+      editorLines.push("Code around the cursor:");
+      editorLines.push(editor.cursor.text.slice(0, 3500));
+    }
+  }
+  if (editor.diagnostics) editorLines.push(`Diagnostics:\n${editor.diagnostics.slice(0, 2000)}`);
+  return editorLines.length ? `Editor context:\n${editorLines.join("\n")}` : "";
+}
+
 export function buildSystem(
   ctx: AgentContext,
   mode: WanwuMode,
@@ -106,6 +139,7 @@ export function buildSystem(
   editor: EditorContext = { openTabs: [] },
   prompt = "",
   selectedSkills?: SkillFile[],
+  opts?: { includeEditorContext?: boolean },
 ): string {
   const memory = discoverMemory(ctx.workspaceRoot)
     .slice(0, 2)
@@ -137,35 +171,7 @@ export function buildSystem(
     ...(editor.recentFiles ?? []),
   ]);
 
-  const editorLines: string[] = [];
-  if (editor.activePath) editorLines.push(`Active file: ${editor.activePath}`);
-  if (editor.openTabs.length) editorLines.push(`Open editors: ${editor.openTabs.join(", ")}`);
-  if (editor.recentFiles?.length) {
-    editorLines.push(`Recently viewed: ${editor.recentFiles.join(", ")}`);
-  }
-  if (editor.selection?.text) {
-    const loc =
-      editor.selection.path != null
-        ? `${editor.selection.path}${
-            editor.selection.startLine != null
-              ? `:${editor.selection.startLine}-${editor.selection.endLine ?? editor.selection.startLine}`
-              : ""
-          }`
-        : "";
-    editorLines.push(`Current selection${loc ? ` (${loc})` : ""}:`);
-    editorLines.push(editor.selection.text.slice(0, 4000));
-  }
-  if (editor.cursor) {
-    const where = editor.cursor.path
-      ? `${editor.cursor.path}:${editor.cursor.line}:${editor.cursor.column}`
-      : `${editor.cursor.line}:${editor.cursor.column}`;
-    editorLines.push(`Caret: ${where}`);
-    if (!editor.selection?.text && editor.cursor.text) {
-      editorLines.push("Code around the cursor:");
-      editorLines.push(editor.cursor.text.slice(0, 3500));
-    }
-  }
-  if (editor.diagnostics) editorLines.push(`Diagnostics:\n${editor.diagnostics.slice(0, 2000)}`);
+  const editorSection = opts?.includeEditorContext === false ? "" : formatEditorContext(editor);
 
   const modeGuide =
     mode === "ask"
@@ -192,7 +198,10 @@ export function buildSystem(
       "Read large files with offset/limit. Issue independent Reads/Greps together when useful.",
       "Editing: Read first. Edit with exact old_string when you have it, and always include intent. A fast apply model turns a sketch or intent into exact hunks (set apply_model / WANWU_APPLY_MODEL for a small model). Write only for new files or full rewrites; pass intent to patch an existing file instead of overwriting it.",
       "After edits: Diagnose (or project tests). Do not claim done until checks pass or you explain why they cannot run.",
+      "Progress, Artifacts & Clarification: For tasks with 3+ steps, call UpdateSteps to display a live checklist and UpdateFocus as phases shift. For substantial reports, RCA analyses, or implementation plans, call CreateArtifact (with kind='plan' and requestFeedback=true for plans awaiting approval) so the UI renders a structured document card rather than dumping long walls of text in chat. When requirements or choices are genuinely ambiguous, call AskUser with concise multiple-choice options (put the recommended option first with '(推荐)') instead of guessing.",
       "Todo for 3+ steps. Task subagents for parallel explore/plan. WebSearch/WebFetch only for fresh public info.",
+      "Built-in Browser & Email: Minimize browser steps! When the user mentions a partial ticket/case number (e.g. '5329' for '20261215435329') or fuzzy keyword (customer/title), call Browser({ action: 'click', target: '5329' }) directly (it auto-matches partial suffixes, rows, and links, clicks, waits for DOM settle, and returns the opened detail page in 1 step) — NEVER ask for the full ticket number first, and NEVER waste turns reading before trying fuzzy click/find. Only if click/find reports not found on the current page, use Browser({ action: 'type', target: '搜索框', text: '5329', pressEnter: true }) in 1 step. When the detail page is already open, call Browser({ action: 'read' }) once. Case attachments: when the user asks to inspect/download case attachments (or when a case comment indicates attachments are needed for analysis), click Browser({ action: 'click', target: 'TOOLKIT' }) then Browser({ action: 'click', target: '获取附件' }) (and click individual attachment/download items if a list opens); browser downloads auto-save silently to ~/.wanwu/browser-downloads and report exact paths (or query Browser({ action: 'downloads' })), then call Read({ path }) to visually inspect images (.png/.jpg/.webp/.gif/.bmp) or parse files (.txt/.log/.json/.csv/.docx/.xlsx/.pdf/.zip). If a login/SSO/CAPTCHA page appears, pause and ask the user to sign in inside the browser panel. When drafting any email or support email (Sev A / Sev B / Sev C / Convert 英文转微软 / general custom email), ALWAYS call DraftEmail (never only print plain email text or manually Write a .eml file) so the desktop app renders the preview card and automatically launches the default mail client via mailto:. Always extract real fields, NEVER write ticket-portal boilerplate like '本案例有附件注意查看' or 'OrgId:xxxxx' into the email (analyze and distill the actual comment & attachment technical content instead), and list any missing items in missingFields instead of guessing.",
+      "Built-in Kusto MCP: Native read-only Kusto MCP tools (mcp__kusto-mcp__list-clusters, check-auth, initialize-connection, show-tables, show-table, execute-query) are natively built in for Azure Data Explorer (including 21Vianet AzureChinaCloud clusters). Prefer mcp__kusto-mcp__* over Python scripts; always include time filters and take/limit in KQL queries, and never print access tokens.",
       "Be concise. If you hit a turn limit, summarize progress and remaining work.",
       "Do not paste full files or long patches in the chat. Use Read/Edit/Write; in chat cite paths and a one-line change.",
       "Put brief planning in <think>...</think>. After </think>, write the user-visible answer only.",
@@ -200,7 +209,7 @@ export function buildSystem(
     `Workspace: ${ctx.workspaceRoot}`,
     `Mode: ${mode}`,
     modeGuide,
-    editorLines.length ? `Editor context:\n${editorLines.join("\n")}` : "",
+    editorSection,
     mcpNames?.length
       ? `MCP tools available (namespaced mcp__server__tool): ${mcpNames.join(", ")}`
       : "",

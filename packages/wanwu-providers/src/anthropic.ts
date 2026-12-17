@@ -1,3 +1,4 @@
+import { flattenText } from "./content.js";
 import { mapHttpError, mapNetworkError } from "./errors.js";
 import { fetchWithRetry } from "./http.js";
 import type {
@@ -12,13 +13,27 @@ import type {
 
 function parseAnthropicUsage(raw: unknown): Usage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const u = raw as { input_tokens?: number; output_tokens?: number };
+  const u = raw as {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
   if (typeof u.input_tokens !== "number" && typeof u.output_tokens !== "number") {
     return undefined;
   }
   const inputTokens = u.input_tokens ?? 0;
   const outputTokens = u.output_tokens ?? 0;
-  return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens };
+  const cacheReadTokens = typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : undefined;
+  const cacheCreationTokens =
+    typeof u.cache_creation_input_tokens === "number" ? u.cache_creation_input_tokens : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
+  };
 }
 
 type AnthropicContentBlock =
@@ -121,10 +136,14 @@ function toAnthropicMessages(messages: ChatMessage[]): Array<{
     if (prev && prev.role === msg.role) {
       const prevBlocks = Array.isArray(prev.content)
         ? prev.content
-        : [{ type: "text" as const, text: prev.content }];
+        : prev.content.trim()
+          ? [{ type: "text" as const, text: prev.content }]
+          : [];
       const msgBlocks = Array.isArray(msg.content)
         ? msg.content
-        : [{ type: "text" as const, text: msg.content }];
+        : msg.content.trim()
+          ? [{ type: "text" as const, text: msg.content }]
+          : [];
       prev.content = [...prevBlocks, ...msgBlocks];
     } else {
       merged.push(msg);
@@ -137,42 +156,57 @@ export async function completeAnthropic(
   resolved: ResolvedProvider,
   request: ChatRequest,
   fetchImpl: FetchLike = fetch,
+  opts?: { signal?: AbortSignal; promptCaching?: boolean },
 ): Promise<ChatResponse> {
   const model = request.model ?? resolved.model;
   const url = `${resolved.baseUrl.replace(/\/$/, "")}/v1/messages`;
   const system = request.messages
     .filter((m) => m.role === "system")
-    .map((m) => m.content)
+    .map((m) => flattenText(m.content))
+    .filter(Boolean)
     .join("\n\n");
+  const enableCache = opts?.promptCaching !== false && process.env.WANWU_PROMPT_CACHE !== "0";
 
   const body: Record<string, unknown> = {
     model,
     max_tokens: request.maxTokens ?? 2048,
     temperature: request.temperature ?? 0.2,
-    system: system || undefined,
+    system: system
+      ? enableCache
+        ? [{ type: "text", text: system, cache_control: { type: "ephemeral" } }]
+        : system
+      : undefined,
     messages: toAnthropicMessages(request.messages),
   };
 
   if (request.tools?.length) {
-    body.tools = request.tools.map((t) => ({
+    body.tools = request.tools.map((t, idx) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters,
+      ...(enableCache && idx === request.tools!.length - 1
+        ? { cache_control: { type: "ephemeral" } }
+        : {}),
     }));
     body.tool_choice = request.toolChoice === "none" ? { type: "none" } : { type: "auto" };
   }
 
   let res: Response;
   try {
-    res = await fetchWithRetry(fetchImpl, url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": resolved.apiKey ?? "",
-        "anthropic-version": "2023-06-01",
+    res = await fetchWithRetry(
+      fetchImpl,
+      url,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": resolved.apiKey ?? "",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-    });
+      { signal: opts?.signal },
+    );
   } catch (err) {
     throw mapNetworkError(resolved.id, err);
   }

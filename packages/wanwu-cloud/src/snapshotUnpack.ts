@@ -31,17 +31,33 @@ export function unpackSnapshot(
 
   mkdirSync(targetDir, { recursive: true });
 
-  // List contents to check for traversal and file count
-  const list = spawnSync("tar", ["-tzf", snapshotPath], { encoding: "utf8" });
+  // List contents verbosely to reject path traversal, drive paths, symlinks/hardlinks, and device nodes
+  const list = spawnSync("tar", ["-tvzf", snapshotPath], { encoding: "utf8" });
   if (list.status !== 0) {
     throw new Error(`invalid snapshot: ${list.stderr}`);
   }
-  const files = (list.stdout ?? "").split("\n").filter(Boolean);
-  if (files.length > maxFiles) {
-    throw new Error(`too many files: ${files.length} > ${maxFiles}`);
+  const entries = (list.stdout ?? "").split(/\r?\n/).filter(Boolean);
+  if (entries.length > maxFiles) {
+    throw new Error(`too many files: ${entries.length} > ${maxFiles}`);
   }
+  for (const line of entries) {
+    const modeChar = line[0];
+    if (modeChar === "l" || modeChar === "h" || modeChar === "b" || modeChar === "c") {
+      throw new Error(`unsafe link/device entry in snapshot: ${line}`);
+    }
+    if (line.includes(" -> ")) {
+      throw new Error(`unsafe symlink entry in snapshot: ${line}`);
+    }
+  }
+  const plainList = spawnSync("tar", ["-tzf", snapshotPath], { encoding: "utf8" });
+  const files = (plainList.stdout ?? "").split(/\r?\n/).filter(Boolean);
   for (const f of files) {
-    if (f.startsWith("/") || f.includes("..")) {
+    const norm = f.replace(/\\/g, "/");
+    if (
+      norm.startsWith("/") ||
+      /^[A-Za-z]:/.test(norm) ||
+      norm.split("/").includes("..")
+    ) {
       throw new Error(`unsafe path in snapshot: ${f}`);
     }
   }

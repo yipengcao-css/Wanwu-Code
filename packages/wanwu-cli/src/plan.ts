@@ -51,6 +51,7 @@ export function writePlanArtifact(opts: {
   body: string;
   generatedBy: string;
   workflowState?: string;
+  quiet?: boolean;
 }): string {
   const outPath = planPathFor(opts.cwd);
   const header = `# Wanwu Plan
@@ -68,7 +69,7 @@ export function writePlanArtifact(opts: {
 `;
   const text = opts.body.includes("## Approval") ? opts.body : `${header}\n${opts.body.trim()}\n${approval}`;
   writeFileSync(outPath, text, "utf8");
-  if (process.env.WANWU_PLAN_QUIET !== "1") {
+  if (!opts.quiet && process.env.WANWU_PLAN_QUIET !== "1") {
     console.log(outPath);
   }
   return outPath;
@@ -82,6 +83,7 @@ export function writePlanArtifact(opts: {
 export async function runPlanAsync(
   task: string,
   cwd: string = findWorkspaceRoot(),
+  opts?: { quiet?: boolean },
 ): Promise<string> {
   const wf = new WorkflowMachine();
   wf.send("start_explore");
@@ -117,10 +119,11 @@ export async function runPlanAsync(
       body: res.text,
       generatedBy: `${res.provider}/${res.model}`,
       workflowState: wf.state,
+      quiet: opts?.quiet,
     });
   }
   writeFileSync(outPath, fallbackPlanBody(task, cwd, wf.state), "utf8");
-  if (process.env.WANWU_PLAN_QUIET !== "1") {
+  if (!opts?.quiet && process.env.WANWU_PLAN_QUIET !== "1") {
     console.log(outPath);
   }
   return outPath;

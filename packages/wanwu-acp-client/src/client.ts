@@ -1,7 +1,18 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import * as readline from "node:readline";
-import { extractText, extractThought, extractTool, extractWorkflowState, formatPermissionSummary } from "./extract.js";
+import {
+  extractArtifact,
+  extractFocus,
+  extractSteps,
+  extractText,
+  extractThought,
+  extractTool,
+  extractWorkflowState,
+  formatPermissionSummary,
+  type ExtractedArtifact,
+  type ExtractedStep,
+} from "./extract.js";
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -15,16 +26,58 @@ export interface AcpPermissionRequest {
   risk?: string;
 }
 
+export interface AcpBrowserRequest {
+  id: number;
+  params: {
+    action: string;
+    url?: string;
+    target?: string;
+    query?: string;
+    text?: string;
+    selector?: string;
+    direction?: string;
+    waitMs?: number;
+    pressEnter?: boolean;
+    doubleClick?: boolean;
+    path?: string;
+  };
+}
+
 export interface AcpEditProposal {
   path: string;
   before: string;
   after: string;
 }
 
+export type AcpStepItem = ExtractedStep;
+export type AcpArtifact = ExtractedArtifact;
+
+export interface AcpAskUserQuestion {
+  question: string;
+  options: string[];
+  isMultiSelect?: boolean;
+}
+
+export interface AcpAskUserRequest {
+  id: number;
+  sessionId?: string;
+  questions: AcpAskUserQuestion[];
+}
+
+export interface AcpCompactResult {
+  compacted: boolean;
+  beforeTokens: number;
+  afterTokens: number;
+  droppedCount: number;
+  maskedToolOutputs: number;
+  messageCount: number;
+}
+
 export interface AcpClientOptions {
   clientName?: string;
   clientVersion?: string;
   protocolVersion?: string;
+  hostBrowser?: boolean;
 }
 
 export class AcpClient extends EventEmitter {
@@ -34,6 +87,7 @@ export class AcpClient extends EventEmitter {
   private readonly clientName: string;
   private readonly clientVersion: string;
   private readonly protocolVersion: string;
+  private readonly hostBrowser: boolean;
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
@@ -43,13 +97,26 @@ export class AcpClient extends EventEmitter {
     this.clientName = opts?.clientName ?? "wanwu-acp-client";
     this.clientVersion = opts?.clientVersion ?? "1.0.0-beta";
     this.protocolVersion = opts?.protocolVersion ?? "0.1.0-wanwu";
+    this.hostBrowser = opts?.hostBrowser === true;
     this.rl = readline.createInterface({ input: child.stdout });
     this.rl.on("line", (line) => this.onLine(line));
     child.stderr.on("data", (buf: Buffer) => {
       this.emit("notification", "stderr", buf.toString("utf8"));
     });
-    child.on("exit", (code) => this.emit("exit", code));
-    child.on("error", (err) => this.emit("error", err));
+    const failPending = (reason: string): void => {
+      for (const [, p] of this.pending) {
+        p.reject(new Error(reason));
+      }
+      this.pending.clear();
+    };
+    child.on("exit", (code) => {
+      failPending(`ACP process exited (${code ?? "signal"})`);
+      this.emit("exit", code);
+    });
+    child.on("error", (err) => {
+      failPending(`ACP process error: ${err.message}`);
+      this.emit("error", err);
+    });
   }
 
   private onLine(line: string): void {
@@ -96,11 +163,53 @@ export class AcpClient extends EventEmitter {
         this.emit("permission", req);
         return;
       }
+      if (msg.method === "host/browser") {
+        const req: AcpBrowserRequest = {
+          id: Number(msg.id),
+          params: (msg.params ?? { action: "read" }) as AcpBrowserRequest["params"],
+        };
+        this.emit("browser", req);
+        return;
+      }
+      if (msg.method === "session/ask_user") {
+        const params = (msg.params ?? {}) as {
+          sessionId?: string;
+          questions?: AcpAskUserQuestion[];
+        };
+        const req: AcpAskUserRequest = {
+          id: Number(msg.id),
+          sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
+          questions: Array.isArray(params.questions) ? params.questions : [],
+        };
+        this.emit("askUser", req);
+        return;
+      }
       this.emit("notification", msg.method, msg.params);
       return;
     }
 
     if (typeof msg.method === "string") {
+      if (msg.method === "host/browser") {
+        const req: AcpBrowserRequest = {
+          id: Number(msg.id),
+          params: (msg.params ?? { action: "read" }) as AcpBrowserRequest["params"],
+        };
+        this.emit("browser", req);
+        return;
+      }
+      if (msg.method === "session/ask_user") {
+        const params = (msg.params ?? {}) as {
+          sessionId?: string;
+          questions?: AcpAskUserQuestion[];
+        };
+        const req: AcpAskUserRequest = {
+          id: Number(msg.id),
+          sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
+          questions: Array.isArray(params.questions) ? params.questions : [],
+        };
+        this.emit("askUser", req);
+        return;
+      }
       this.emit("notification", msg.method, msg.params);
       const tool = extractTool(msg.params);
       if (tool) {
@@ -122,14 +231,30 @@ export class AcpClient extends EventEmitter {
       if (workflowState) {
         this.emit("workflow", workflowState);
       }
+      const steps = extractSteps(msg.params);
+      if (steps) {
+        this.emit("steps", steps);
+      }
+      const focus = extractFocus(msg.params);
+      if (focus !== undefined) {
+        this.emit("focus", focus);
+      }
+      const artifact = extractArtifact(msg.params);
+      if (artifact) {
+        this.emit("artifact", artifact);
+      }
     }
   }
 
   respond(id: number, result: unknown): void {
+    if (this.child.killed || this.child.stdin.destroyed) return;
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
   }
 
   request(method: string, params?: unknown): Promise<unknown> {
+    if (this.child.killed || this.child.stdin.destroyed) {
+      return Promise.reject(new Error(`ACP process not running (${method})`));
+    }
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
     return new Promise((resolve, reject) => {
@@ -147,6 +272,7 @@ export class AcpClient extends EventEmitter {
     return this.request("initialize", {
       protocolVersion: this.protocolVersion,
       clientInfo: { name: this.clientName, version: this.clientVersion },
+      capabilities: { hostBrowser: this.hostBrowser },
     });
   }
 
@@ -202,6 +328,21 @@ export class AcpClient extends EventEmitter {
     await this.request("session/cancel", sessionId ? { sessionId } : {});
   }
 
+  async compactSession(sessionId?: string, keepRecent?: number): Promise<AcpCompactResult> {
+    const result = (await this.request("session/compact", {
+      ...(sessionId ? { sessionId } : {}),
+      ...(keepRecent ? { keepRecent } : {}),
+    })) as Partial<AcpCompactResult>;
+    return {
+      compacted: Boolean(result?.compacted),
+      beforeTokens: Number(result?.beforeTokens ?? 0),
+      afterTokens: Number(result?.afterTokens ?? 0),
+      droppedCount: Number(result?.droppedCount ?? 0),
+      maskedToolOutputs: Number(result?.maskedToolOutputs ?? 0),
+      messageCount: Number(result?.messageCount ?? 0),
+    };
+  }
+
   async prompt(
     sessionId: string,
     text: string,
@@ -209,6 +350,7 @@ export class AcpClient extends EventEmitter {
       diagnostics?: string;
       terminal?: string;
       images?: string[];
+      files?: string[];
       attachments?: Array<{ path?: string; data?: string; mediaType?: string }>;
     },
   ): Promise<unknown> {
@@ -219,11 +361,16 @@ export class AcpClient extends EventEmitter {
       ...(context?.diagnostics ? { diagnostics: context.diagnostics } : {}),
       ...(context?.terminal ? { terminal: context.terminal } : {}),
       ...(context?.images?.length ? { images: context.images } : {}),
+      ...(context?.files?.length ? { files: context.files } : {}),
       ...(context?.attachments?.length ? { attachments: context.attachments } : {}),
     });
   }
 
   dispose(): void {
+    for (const [, p] of this.pending) {
+      p.reject(new Error("ACP client disposed"));
+    }
+    this.pending.clear();
     this.rl?.close();
     if (!this.child.killed) {
       this.child.kill();

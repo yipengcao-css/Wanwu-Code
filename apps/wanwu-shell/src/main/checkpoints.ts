@@ -6,7 +6,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import { resolveInsideRoot } from "./pathSandbox.js";
+
+const SAFE_CHECKPOINT_ID = /^[\w.-]+$/;
+
+function isSafeCheckpointId(id: string): boolean {
+  return Boolean(id) && id !== "." && id !== ".." && SAFE_CHECKPOINT_ID.test(id);
+}
 
 /**
  * On-disk format matches packages/wanwu-cli/src/native/checkpoints.ts
@@ -24,10 +31,12 @@ function dir(root: string): string {
 }
 
 function readMeta(root: string, id: string): CheckpointMeta | undefined {
+  if (!isSafeCheckpointId(id)) return undefined;
   const path = join(dir(root), id, "meta.json");
   if (!existsSync(path)) return undefined;
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as CheckpointMeta;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as CheckpointMeta;
+    return { ...parsed, id };
   } catch {
     return undefined;
   }
@@ -38,6 +47,7 @@ export function listCheckpoints(root: string): CheckpointMeta[] {
   if (!existsSync(base)) return [];
   const out: CheckpointMeta[] = [];
   for (const name of readdirSync(base)) {
+    if (!isSafeCheckpointId(name)) continue;
     const meta = readMeta(root, name);
     if (meta) out.push(meta);
   }
@@ -52,17 +62,20 @@ export function restoreCheckpoint(
   root: string,
   turnId: string,
 ): { restored: string[]; deleted: string[]; missing: string[] } {
+  if (!isSafeCheckpointId(turnId)) return { restored: [], deleted: [], missing: [] };
   const meta = readMeta(root, turnId);
   if (!meta) return { restored: [], deleted: [], missing: [] };
   const restored: string[] = [];
   const deleted: string[] = [];
   const missing: string[] = [];
+  const filesRoot = resolve(dir(root), turnId, "files");
   for (const f of meta.files) {
-    const abs = join(root, f.path);
     try {
+      const abs = resolveInsideRoot(root, f.path);
+      const normRel = relative(resolve(root), abs).replace(/\\/g, "/");
       if (f.existed) {
-        const backup = join(dir(root), turnId, "files", f.path);
-        if (!existsSync(backup)) {
+        const backup = resolve(filesRoot, normRel);
+        if (relative(filesRoot, backup).startsWith("..") || !existsSync(backup)) {
           missing.push(f.path);
           continue;
         }

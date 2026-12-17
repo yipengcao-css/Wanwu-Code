@@ -12,6 +12,8 @@ describe("path jail", () => {
     expect(outsideWorkspacePaths("type C:\\Windows\\win.ini", root).length).toBeGreaterThan(0);
     expect(outsideWorkspacePaths("cat ../secret.txt", root)).toContain("../secret.txt");
     expect(outsideWorkspacePaths("echo ~/id_rsa", root)).toContain("~/id_rsa");
+    expect(outsideWorkspacePaths("ls ~/.wanwu/skill-packs/azure-ops", root)).toEqual([]);
+    expect(outsideWorkspacePaths("ls ~/.wanwu/browser-downloads", root)).toEqual([]);
     expect(outsideWorkspacePaths("echo hello && ls src", root)).toEqual([]);
   });
 

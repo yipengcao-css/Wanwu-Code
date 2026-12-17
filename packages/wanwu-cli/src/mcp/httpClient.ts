@@ -22,6 +22,7 @@ function parseSseResult(body: string): unknown {
 export class McpHttpClient implements McpClient {
   private nextId = 1;
   private started = false;
+  private sessionId: string | undefined;
 
   constructor(private readonly config: McpServerConfig) {}
 
@@ -39,6 +40,7 @@ export class McpHttpClient implements McpClient {
       capabilities: {},
       clientInfo: { name: "wanwu", version: "1.0.0-beta" },
     });
+    await this.notify("notifications/initialized", {}).catch(() => undefined);
     this.started = true;
   }
 
@@ -85,12 +87,10 @@ export class McpHttpClient implements McpClient {
 
   dispose(): void {
     this.started = false;
+    this.sessionId = undefined;
   }
 
-  private async request(method: string, params: unknown): Promise<unknown> {
-    const url = this.config.url;
-    if (!url) throw new Error(`mcp server ${this.config.name} has no url`);
-    const id = this.nextId++;
+  private async buildHeaders(): Promise<Record<string, string>> {
     const auth = await authorizationHeader(this.config.name, this.config.oauth);
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -98,11 +98,36 @@ export class McpHttpClient implements McpClient {
       ...this.config.headers,
     };
     if (auth) headers.authorization = auth;
+    if (this.sessionId) headers["mcp-session-id"] = this.sessionId;
+    return headers;
+  }
+
+  private async notify(method: string, params: unknown): Promise<void> {
+    const url = this.config.url;
+    if (!url) return;
+    const headers = await this.buildHeaders();
+    await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", method, params }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  }
+
+  private async request(method: string, params: unknown): Promise<unknown> {
+    const url = this.config.url;
+    if (!url) throw new Error(`mcp server ${this.config.name} has no url`);
+    const id = this.nextId++;
+    const headers = await this.buildHeaders();
+    const timeoutMs = method === "tools/call" ? 120_000 : 30_000;
     const res = await fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) this.sessionId = sid;
     const ctype = res.headers.get("content-type") ?? "";
     const text = await res.text();
     if (!res.ok) {
@@ -111,7 +136,12 @@ export class McpHttpClient implements McpClient {
     if (ctype.includes("text/event-stream")) {
       return parseSseResult(text);
     }
-    const msg = JSON.parse(text) as { result?: unknown; error?: { message?: string } };
+    let msg: { result?: unknown; error?: { message?: string } };
+    try {
+      msg = JSON.parse(text) as { result?: unknown; error?: { message?: string } };
+    } catch {
+      throw new Error(`mcp ${this.config.name} ${method} returned invalid JSON: ${text.slice(0, 200)}`);
+    }
     if (msg.error) throw new Error(msg.error.message ?? "MCP HTTP error");
     return msg.result;
   }

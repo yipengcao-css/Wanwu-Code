@@ -1,5 +1,6 @@
-import { statSync } from "node:fs";
-import { basename, isAbsolute } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {
   discoverSkills,
   loadFullSkillBody,
@@ -84,7 +85,30 @@ export function parseSkillImports(prompt: string): SkillFile[] {
   return out;
 }
 
-function readExternalSkill(absPath: string): SkillFile | undefined {
+function isInsideDir(root: string, candidate: string): boolean {
+  try {
+    const r = existsSync(root) ? realpathSync(root) : resolve(root);
+    const c = existsSync(candidate) ? realpathSync(candidate) : resolve(candidate);
+    const rel = relative(r, c);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedSkillFilePath(absPath: string, workspaceRoot: string): boolean {
+  if (process.env.WANWU_ALLOW_EXTERNAL_SKILLFILES === "1") return true;
+  const home = homedir();
+  const allowedRoots = [
+    workspaceRoot,
+    join(home, ".wanwu"),
+    join(home, ".agents"),
+  ];
+  return allowedRoots.some((root) => isInsideDir(root, absPath));
+}
+
+function readExternalSkill(absPath: string, workspaceRoot: string): SkillFile | undefined {
+  if (!isAllowedSkillFilePath(absPath, workspaceRoot)) return undefined;
   try {
     const st = statSync(absPath);
     if (!st.isFile() || st.size > 64 * 1024) return undefined;
@@ -139,7 +163,7 @@ export function resolvePromptSkills(cwd: string, prompt: string): SkillFile[] {
   for (const s of matchSkillsFromPrompt(prompt, all)) pushSkill(base, s);
   const extra = [
     ...parseSkillFilePaths(prompt).flatMap((p) => {
-      const skill = readExternalSkill(p);
+      const skill = readExternalSkill(p, cwd);
       return skill ? [skill] : [];
     }),
     ...parseSkillImports(prompt),

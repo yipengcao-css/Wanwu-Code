@@ -15,6 +15,8 @@ export function OrbitBar(props: {
   onMode: (m: WanwuMode) => void;
   onOpenFolder: () => void;
   onOpenRecent?: (dir: string) => void;
+  onToggleBrowser: () => void;
+  browserOpen?: boolean;
   onToggleTerminal: () => void;
   onSave: () => void;
   onOpenSettings: () => void;
@@ -63,6 +65,14 @@ export function OrbitBar(props: {
         </button>
         <button type="button" className="btn" onClick={props.onSave}>
           保存文件
+        </button>
+        <button
+          type="button"
+          className={`btn${props.browserOpen ? " active-pill" : ""}`}
+          onClick={props.onToggleBrowser}
+          title="打开/切换内置浏览器面板（支持内网登录与 Agent 自动读取页面生成邮件）"
+        >
+          浏览器
         </button>
         <button type="button" className="btn" onClick={props.onToggleTerminal}>
           终端

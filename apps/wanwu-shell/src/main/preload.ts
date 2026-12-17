@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 export type WanwuBridge = {
   workspace: {
@@ -6,9 +6,12 @@ export type WanwuBridge = {
     openDialog: () => Promise<string | null>;
     openPath: (dir: string) => Promise<string>;
     existing: (dirs: string[]) => Promise<string[]>;
-    /** No folder open: create `Desktop/Wanwu-<task>` and use it as the workspace. */
-    ensureDesktop: (prompt?: string) => Promise<{ root: string; created: boolean }>;
-    onChanged: (cb: (root: string) => void) => () => void;
+    /** Clear active workspace binding so a new chat starts in a fresh workspace on first prompt. */
+    clear: () => Promise<boolean>;
+    /** No folder open: create `Desktop/SR#<ticket>` (or `Desktop/Wanwu-<task>`) and use it as the workspace. */
+    ensureDesktop: (prompt?: string) => Promise<{ root: string; created: boolean; ticketNumber?: string }>;
+    onChanged: (cb: (root: string | null) => void) => () => void;
+    onRenamed: (cb: (payload: { from: string; to: string; ticketNumber: string }) => void) => () => void;
   };
   fs: {
     list: (rel?: string) => Promise<{ name: string; path: string; type: "file" | "dir" }[]>;
@@ -73,6 +76,186 @@ export type WanwuBridge = {
   media: {
     saveImage: (payload: { name?: string; mime?: string; dataBase64: string }) => Promise<string>;
     pickImages: () => Promise<string[]>;
+    pickFiles: () => Promise<
+      Array<{
+        kind: "image" | "file";
+        name: string;
+        path: string;
+        sizeBytes: number;
+        ext: string;
+        preview?: string;
+      }>
+    >;
+    saveFile: (payload: {
+      name?: string;
+      mime?: string;
+      dataBase64?: string;
+      sourcePath?: string;
+    }) => Promise<{
+      kind: "image" | "file";
+      name: string;
+      path: string;
+      sizeBytes: number;
+      ext: string;
+      preview?: string;
+    }>;
+    openFile: (path: string) => Promise<{ ok: boolean; error?: string }>;
+    getPathForFile: (file: File) => string;
+    readDataUrl: (path: string) => Promise<string>;
+  };
+  browser: {
+    register: (webContentsId: number) => Promise<boolean>;
+    unregister: (webContentsId: number) => Promise<boolean>;
+    syncTabs: (payload: {
+      activeTabId: string;
+      tabs: Array<{
+        id: string;
+        webContentsId?: number;
+        url: string;
+        title: string;
+        loading: boolean;
+      }>;
+    }) => Promise<boolean>;
+    readPage: () => Promise<{ ok: boolean; text: string }>;
+    listDownloads: () => Promise<
+      Array<{
+        id: string;
+        fileName: string;
+        savePath: string;
+        url: string;
+        mimeType: string;
+        totalBytes: number;
+        receivedBytes: number;
+        state: "progressing" | "completed" | "cancelled" | "interrupted";
+        startedAt: number;
+        completedAt?: number;
+      }>
+    >;
+    openDownload: (savePath: string) => Promise<{ ok: boolean; error?: string }>;
+    revealDownload: (savePath: string) => Promise<{ ok: boolean; error?: string }>;
+    openDownloadsDir: () => Promise<{ ok: boolean; path?: string; error?: string }>;
+    openExternal: (url: string) => Promise<{ ok: boolean; error?: string }>;
+    downloadCurrent: () => Promise<{ ok: boolean; error?: string }>;
+    onDownload: (
+      cb: (item: {
+        id: string;
+        fileName: string;
+        savePath: string;
+        url: string;
+        mimeType: string;
+        totalBytes: number;
+        receivedBytes: number;
+        state: "progressing" | "completed" | "cancelled" | "interrupted";
+        startedAt: number;
+        completedAt?: number;
+      }) => void,
+    ) => () => void;
+    onStatus: (cb: (text: string) => void) => () => void;
+    onTabCommand: (
+      cb: (cmd: {
+        action: "open" | "switch" | "close";
+        tabId?: string;
+        url?: string;
+        title?: string;
+        activate?: boolean;
+        reuseBlankActive?: boolean;
+      }) => void,
+    ) => () => void;
+    onOpenPanel: (cb: (payload?: { url?: string }) => void) => () => void;
+  };
+  mail: {
+    copyRich: (payload: { html: string; text?: string }) => Promise<{ ok: boolean }>;
+    exportEml: (payload: {
+      to?: string;
+      cc?: string;
+      subject: string;
+      html: string;
+      text: string;
+      suggestedFileName?: string;
+    }) => Promise<{ saved: boolean; path?: string }>;
+    openEml: (payload: {
+      to?: string;
+      cc?: string;
+      subject: string;
+      html: string;
+      text: string;
+      suggestedFileName?: string;
+    }) => Promise<{
+      ok: boolean;
+      method?: "outlook-com" | "eml" | "mailto";
+      truncated?: boolean;
+      path?: string;
+      error?: string;
+    }>;
+    openMailto: (payload: {
+      to?: string;
+      cc?: string;
+      subject: string;
+      html: string;
+      text: string;
+      suggestedFileName?: string;
+    }) => Promise<{ ok: boolean; truncated?: boolean; copiedRich?: boolean; url?: string; error?: string }>;
+    getProfile: () => Promise<{
+      engineerName: string;
+      defaultCc: string;
+      signature: string;
+      autoOpenDraft: boolean;
+      autoOpenMode: "mailto" | "outlook" | "off";
+    }>;
+    saveProfile: (patch: {
+      engineerName?: string;
+      defaultCc?: string;
+      signature?: string;
+      autoOpenDraft?: boolean;
+      autoOpenMode?: "mailto" | "outlook" | "off";
+    }) => Promise<{
+      engineerName: string;
+      defaultCc: string;
+      signature: string;
+      autoOpenDraft: boolean;
+      autoOpenMode: "mailto" | "outlook" | "off";
+    }>;
+  };
+  kusto: {
+    getStatus: () => Promise<{
+      enabled: boolean;
+      cloud: "AzureChinaCloud" | "AzureCloud";
+      authMethod: "azure-cli" | "service-principal";
+      customClustersText: string;
+      builtinClusterCount: number;
+      hasExternalOverride: boolean;
+    }>;
+    saveConfig: (patch: {
+      enabled?: boolean;
+      cloud?: "AzureChinaCloud" | "AzureCloud";
+      authMethod?: "azure-cli" | "service-principal";
+      customClustersText?: string;
+    }) => Promise<{
+      enabled: boolean;
+      cloud: "AzureChinaCloud" | "AzureCloud";
+      authMethod: "azure-cli" | "service-principal";
+      customClustersText: string;
+      builtinClusterCount: number;
+      hasExternalOverride: boolean;
+    }>;
+    checkAuth: () => Promise<{
+      azInstalled: boolean;
+      loggedIn: boolean;
+      cloud?: string;
+      user?: string;
+      subscription?: string;
+      tenantId?: string;
+      error?: string;
+    }>;
+    login: (cloud?: "AzureChinaCloud" | "AzureCloud") => Promise<{
+      azInstalled: boolean;
+      loggedIn: boolean;
+      cloud?: string;
+      user?: string;
+      subscription?: string;
+      tenantId?: string;
+      error?: string;
+    }>;
   };
   skills: {
     list: () => Promise<
@@ -134,13 +317,29 @@ export type WanwuBridge = {
     setSession: (sessionId: string) => Promise<{ sessionId?: string }>;
     prompt: (
       text: string,
-      context?: { diagnostics?: string; terminal?: string; images?: string[] },
+      context?: { diagnostics?: string; terminal?: string; images?: string[]; files?: string[] },
+      sessionId?: string,
     ) => Promise<{
       stopReason?: string;
-      usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+      usage?: {
+        inputTokens?: number;
+        outputTokens?: number;
+        totalTokens?: number;
+        cacheReadTokens?: number;
+        cacheCreationTokens?: number;
+      };
       checkpointId?: string;
+      sessionId?: string;
     }>;
     cancel: () => Promise<boolean>;
+    compact: (sessionId?: string) => Promise<{
+      compacted: boolean;
+      beforeTokens: number;
+      afterTokens: number;
+      droppedCount: number;
+      maskedToolOutputs: number;
+      messageCount: number;
+    }>;
     listSessions: () => Promise<{
       sessions: Array<{
         id: string;
@@ -155,6 +354,13 @@ export type WanwuBridge = {
     renameSession: (sessionId: string, title: string) => Promise<{ ok: boolean }>;
     deleteSession: (sessionId: string) => Promise<{ ok: boolean }>;
     respondPermission: (id: number, optionId: string) => Promise<boolean>;
+    respondAskUser: (
+      id: number,
+      response: {
+        cancelled?: boolean;
+        answers: Array<{ question: string; selected: string[]; customText?: string }>;
+      },
+    ) => Promise<boolean>;
     dispose: () => Promise<boolean>;
     onMessage: (cb: (text: string) => void) => () => void;
     onThought: (cb: (text: string) => void) => () => void;
@@ -170,6 +376,30 @@ export type WanwuBridge = {
       cb: (edit: { path: string; before: string; after: string }) => void,
     ) => () => void;
     onWorkflow: (cb: (state: string) => void) => () => void;
+    onSteps: (
+      cb: (steps: Array<{ title: string; status: "pending" | "in_progress" | "done" | "skipped" | "failed" }>) => void,
+    ) => () => void;
+    onFocus: (cb: (focus: string) => void) => () => void;
+    onArtifact: (
+      cb: (artifact: {
+        id: string;
+        name: string;
+        title: string;
+        summary: string;
+        kind: "plan" | "report" | "rca" | "doc";
+        path: string;
+        content: string;
+        requestFeedback: boolean;
+        createdAt: string;
+      }) => void,
+    ) => () => void;
+    onAskUser: (
+      cb: (req: {
+        id: number;
+        sessionId?: string;
+        questions: Array<{ question: string; options: string[]; isMultiSelect?: boolean }>;
+      }) => void,
+    ) => () => void;
   };
   term: {
     start: (id: string, cols?: number, rows?: number) => Promise<boolean>;
@@ -178,9 +408,67 @@ export type WanwuBridge = {
     stop: (id: string) => Promise<boolean>;
     onData: (cb: (payload: { id: string; data: string }) => void) => () => void;
   };
+  voice: {
+    getConfig: (forcePrivacyCheck?: boolean) => Promise<{
+      engine: "auto" | "api" | "windows-winrt" | "windows-dictation";
+      language: string;
+      apiBaseUrl: string;
+      apiModel: string;
+      autoSend: boolean;
+      hasApiKey: boolean;
+      hasProviderApi: boolean;
+      providerBaseUrl: string;
+      isWindows: boolean;
+      winrtPrivacyAccepted: boolean;
+      resolvedAutoEngine: "api" | "windows-winrt" | "windows-dictation";
+    }>;
+    saveConfig: (patch: {
+      engine?: "auto" | "api" | "windows-winrt" | "windows-dictation";
+      language?: string;
+      apiBaseUrl?: string;
+      apiModel?: string;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      autoSend?: boolean;
+    }) => Promise<{
+      engine: "auto" | "api" | "windows-winrt" | "windows-dictation";
+      language: string;
+      apiBaseUrl: string;
+      apiModel: string;
+      autoSend: boolean;
+      hasApiKey: boolean;
+      hasProviderApi: boolean;
+      providerBaseUrl: string;
+      isWindows: boolean;
+      winrtPrivacyAccepted: boolean;
+      resolvedAutoEngine: "api" | "windows-winrt" | "windows-dictation";
+    }>;
+    transcribeWav: (payload: { wavBase64: string; language?: string }) => Promise<{
+      ok: boolean;
+      text?: string;
+      engine?: string;
+      code?: string;
+      error?: string;
+    }>;
+    startWinrt: (language?: string) => Promise<{ ok: boolean; lang?: string; code?: string; error?: string }>;
+    stopWinrt: () => Promise<{ ok: boolean }>;
+    triggerSystemDictation: () => Promise<{ ok: boolean; error?: string }>;
+    openPrivacySettings: () => Promise<{ ok: boolean }>;
+    onEvent: (
+      cb: (evt: {
+        type: "ready" | "partial" | "final" | "completed" | "stopped" | "error";
+        text?: string;
+        lang?: string;
+        status?: string;
+        code?: string;
+        message?: string;
+      }) => void,
+    ) => () => void;
+  };
   shell: {
     onFocusAgent: (cb: () => void) => () => void;
     onToggleTerminal: (cb: () => void) => () => void;
+    onToggleVoice: (cb: () => void) => () => void;
   };
   settings: {
     get: () => Promise<{
@@ -188,6 +476,15 @@ export type WanwuBridge = {
       model: string;
       baseUrl: string;
       permissionMode: string;
+      sandbox: string;
+      imageInput: boolean;
+      managedPolicy?: {
+        maxPermissionMode?: string;
+        enforcedSandbox?: string;
+        allowedProviders?: string[];
+        disableWebTools?: boolean;
+        disableWorkspaceHooks?: boolean;
+      };
       hasApiKey: boolean;
       configPath: string;
       sources: string[];
@@ -198,11 +495,22 @@ export type WanwuBridge = {
       baseUrl?: string;
       apiKey?: string;
       permissionMode?: string;
+      sandbox?: string;
+      imageInput?: boolean;
     }) => Promise<{
       activeProvider: string;
       model: string;
       baseUrl: string;
       permissionMode: string;
+      sandbox: string;
+      imageInput: boolean;
+      managedPolicy?: {
+        maxPermissionMode?: string;
+        enforcedSandbox?: string;
+        allowedProviders?: string[];
+        disableWebTools?: boolean;
+        disableWorkspaceHooks?: boolean;
+      };
       hasApiKey: boolean;
       configPath: string;
       sources: string[];
@@ -272,8 +580,11 @@ const bridge: WanwuBridge = {
     openDialog: () => ipcRenderer.invoke("workspace:openDialog"),
     openPath: (dir) => ipcRenderer.invoke("workspace:openPath", dir),
     existing: (dirs) => ipcRenderer.invoke("workspace:existing", dirs),
+    clear: () => ipcRenderer.invoke("workspace:clear"),
     ensureDesktop: (prompt) => ipcRenderer.invoke("workspace:ensureDesktop", prompt),
-    onChanged: (cb) => on("workspace:changed", (r) => cb(String(r))),
+    onChanged: (cb) => on("workspace:changed", (r) => cb(typeof r === "string" && r.trim() ? r : null)),
+    onRenamed: (cb) =>
+      on("workspace:renamed", (p) => cb(p as { from: string; to: string; ticketNumber: string })),
   },
   fs: {
     list: (rel) => ipcRenderer.invoke("fs:list", rel),
@@ -316,6 +627,47 @@ const bridge: WanwuBridge = {
   media: {
     saveImage: (payload) => ipcRenderer.invoke("media:saveImage", payload),
     pickImages: () => ipcRenderer.invoke("media:pickImages"),
+    pickFiles: () => ipcRenderer.invoke("media:pickFiles"),
+    saveFile: (payload) => ipcRenderer.invoke("media:saveFile", payload),
+    openFile: (p) => ipcRenderer.invoke("media:openFile", p),
+    getPathForFile: (file) => {
+      try {
+        return webUtils.getPathForFile(file);
+      } catch {
+        return "";
+      }
+    },
+    readDataUrl: (p) => ipcRenderer.invoke("media:readDataUrl", p),
+  },
+  browser: {
+    register: (id) => ipcRenderer.invoke("browser:register", id),
+    unregister: (id) => ipcRenderer.invoke("browser:unregister", id),
+    syncTabs: (payload) => ipcRenderer.invoke("browser:syncTabs", payload),
+    readPage: () => ipcRenderer.invoke("browser:readPage"),
+    listDownloads: () => ipcRenderer.invoke("browser:listDownloads"),
+    openDownload: (savePath) => ipcRenderer.invoke("browser:openDownload", savePath),
+    revealDownload: (savePath) => ipcRenderer.invoke("browser:revealDownload", savePath),
+    openDownloadsDir: () => ipcRenderer.invoke("browser:openDownloadsDir"),
+    openExternal: (url) => ipcRenderer.invoke("browser:openExternal", url),
+    downloadCurrent: () => ipcRenderer.invoke("browser:downloadCurrent"),
+    onDownload: (cb) => on("browser:download", (item) => cb(item as never)),
+    onStatus: (cb) => on("browser:status", (text) => cb(String(text))),
+    onTabCommand: (cb) => on("browser:tabCommand", (cmd) => cb(cmd as never)),
+    onOpenPanel: (cb) => on("shell:open-browser", (p) => cb(p as { url?: string } | undefined)),
+  },
+  mail: {
+    copyRich: (payload) => ipcRenderer.invoke("mail:copyRich", payload),
+    exportEml: (payload) => ipcRenderer.invoke("mail:exportEml", payload),
+    openEml: (payload) => ipcRenderer.invoke("mail:openEml", payload),
+    openMailto: (payload) => ipcRenderer.invoke("mail:openMailto", payload),
+    getProfile: () => ipcRenderer.invoke("mail:getProfile"),
+    saveProfile: (patch) => ipcRenderer.invoke("mail:saveProfile", patch),
+  },
+  kusto: {
+    getStatus: () => ipcRenderer.invoke("kusto:getStatus"),
+    saveConfig: (patch) => ipcRenderer.invoke("kusto:saveConfig", patch),
+    checkAuth: () => ipcRenderer.invoke("kusto:checkAuth"),
+    login: (cloud) => ipcRenderer.invoke("kusto:login", cloud),
   },
   skills: {
     list: () => ipcRenderer.invoke("skills:list"),
@@ -334,14 +686,19 @@ const bridge: WanwuBridge = {
     ensure: (resumeId) => ipcRenderer.invoke("acp:ensure", resumeId),
     newChat: () => ipcRenderer.invoke("acp:newChat"),
     setSession: (sessionId) => ipcRenderer.invoke("acp:setSession", sessionId),
-    prompt: (text, context) => ipcRenderer.invoke("acp:prompt", text, context),
+    prompt: (text, context, sessionId) => ipcRenderer.invoke("acp:prompt", text, context, sessionId),
     cancel: () => ipcRenderer.invoke("acp:cancel"),
+    compact: (sessionId) => ipcRenderer.invoke("acp:compact", sessionId),
     listSessions: () => ipcRenderer.invoke("acp:listSessions"),
     loadSession: (sessionId) => ipcRenderer.invoke("acp:loadSession", sessionId),
     renameSession: (sessionId, title) => ipcRenderer.invoke("acp:renameSession", sessionId, title),
     deleteSession: (sessionId) => ipcRenderer.invoke("acp:deleteSession", sessionId),
     respondPermission: (id, optionId) => {
       ipcRenderer.send("acp:respondPermission", id, optionId);
+      return Promise.resolve(true);
+    },
+    respondAskUser: (id, response) => {
+      ipcRenderer.send("acp:respondAskUser", id, response);
       return Promise.resolve(true);
     },
     dispose: () => ipcRenderer.invoke("acp:dispose"),
@@ -353,6 +710,10 @@ const bridge: WanwuBridge = {
     onPermission: (cb) => on("acp:permission", (t) => cb(t as never)),
     onEdit: (cb) => on("acp:edit", (t) => cb(t as never)),
     onWorkflow: (cb) => on("acp:workflow", (s) => cb(String(s))),
+    onSteps: (cb) => on("acp:steps", (s) => cb(s as never)),
+    onFocus: (cb) => on("acp:focus", (f) => cb(String(f))),
+    onArtifact: (cb) => on("acp:artifact", (a) => cb(a as never)),
+    onAskUser: (cb) => on("acp:askUser", (r) => cb(r as never)),
   },
   term: {
     start: (id, cols, rows) => ipcRenderer.invoke("term:start", id, cols, rows),
@@ -361,9 +722,20 @@ const bridge: WanwuBridge = {
     stop: (id) => ipcRenderer.invoke("term:stop", id),
     onData: (cb) => on("term:data", (p) => cb(p as never)),
   },
+  voice: {
+    getConfig: (force) => ipcRenderer.invoke("voice:getConfig", force),
+    saveConfig: (patch) => ipcRenderer.invoke("voice:saveConfig", patch),
+    transcribeWav: (payload) => ipcRenderer.invoke("voice:transcribeWav", payload),
+    startWinrt: (language) => ipcRenderer.invoke("voice:startWinrt", language),
+    stopWinrt: () => ipcRenderer.invoke("voice:stopWinrt"),
+    triggerSystemDictation: () => ipcRenderer.invoke("voice:triggerSystemDictation"),
+    openPrivacySettings: () => ipcRenderer.invoke("voice:openPrivacySettings"),
+    onEvent: (cb) => on("voice:event", (evt) => cb(evt as never)),
+  },
   shell: {
     onFocusAgent: (cb) => on("shell:focus-agent", () => cb()),
     onToggleTerminal: (cb) => on("shell:toggle-terminal", () => cb()),
+    onToggleVoice: (cb) => on("shell:toggle-voice", () => cb()),
   },
   settings: {
     get: () => ipcRenderer.invoke("settings:get"),

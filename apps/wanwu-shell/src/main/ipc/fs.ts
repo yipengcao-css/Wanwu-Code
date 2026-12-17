@@ -2,7 +2,14 @@ import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import fs from "node:fs/promises";
 import { watch, type FSWatcher } from "node:fs";
 import path from "node:path";
-import { createDesktopProject } from "../desktopWorkspace.js";
+import {
+  createDesktopWorkspace,
+  extractTicketNumber,
+  normalizeTicketNumber,
+  promoteAutoDesktopWorkspace,
+  resolveTicketForNewWorkspace,
+} from "../desktopWorkspace.js";
+import { peekActiveBrowserTicketNumber } from "./browser.js";
 import { existingDirectories } from "../existingDirs.js";
 import { LIST_SKIP, shouldListEntry } from "../listFilter.js";
 import { resolveInsideRoot } from "../pathSandbox.js";
@@ -20,7 +27,12 @@ async function listDir(root: string, rel = "."): Promise<DirEntry[]> {
   for (const name of names.sort()) {
     if (!shouldListEntry(name)) continue;
     const childAbs = path.join(abs, name);
-    const st = await fs.stat(childAbs);
+    let st;
+    try {
+      st = await fs.stat(childAbs);
+    } catch {
+      continue;
+    }
     const childRel = path.relative(root, childAbs).split(path.sep).join("/");
     out.push({
       name,
@@ -94,11 +106,74 @@ async function searchInWorkspace(root: string, query: string): Promise<SearchHit
 
 let watcher: FSWatcher | undefined;
 let watchTimer: ReturnType<typeof setTimeout> | undefined;
+const pendingChangedPaths = new Set<string>();
+/** Set only when Wanwu auto-created a temporary `Desktop/Wanwu-...` folder waiting for a queried SR#. */
+let autoPendingRenameRoot: string | null = null;
+let pendingQueriedTicket: { number: string; priority: number } | null = null;
+/** Remember the workspace left when starting a new chat so stale browser tabs don't bounce back to it. */
+let previousSessionWorkspaceRoot: string | null = null;
+
+export function clearAutoWorkspaceTracking(): void {
+  autoPendingRenameRoot = null;
+  pendingQueriedTicket = null;
+}
+
+/**
+ * Record a full ticket/SR number discovered during an agent turn.
+ * Higher priority (e.g. DraftEmail=2) overrides lower priority (browser=1, assistant text=0).
+ */
+export function noteQueriedTicketNumber(raw?: string | null, priority = 1): void {
+  if (!autoPendingRenameRoot) return;
+  const sr = normalizeTicketNumber(raw) ?? extractTicketNumber(raw);
+  if (!sr) return;
+  if (!pendingQueriedTicket || priority >= pendingQueriedTicket.priority) {
+    pendingQueriedTicket = { number: sr, priority };
+  }
+}
+
+export async function finalizeAutoTicketWorkspace(opts: {
+  getRoot: () => string | null;
+  applyRenamedRoot: (nextRoot: string) => void;
+  beforeRename: () => void;
+  getWin: () => BrowserWindow | null;
+}): Promise<{ from: string; to: string; ticketNumber: string } | null> {
+  const fromDir = autoPendingRenameRoot;
+  const ticket = pendingQueriedTicket?.number;
+  if (!fromDir || !ticket) return null;
+  const active = opts.getRoot();
+  if (!active || path.resolve(active).toLowerCase() !== path.resolve(fromDir).toLowerCase()) {
+    clearAutoWorkspaceTracking();
+    return null;
+  }
+
+  stopWatching();
+  opts.beforeRename();
+
+  const promoted = await promoteAutoDesktopWorkspace(fromDir, ticket);
+  clearAutoWorkspaceTracking();
+  if (!promoted) {
+    startWatching(active, opts.getWin);
+    return null;
+  }
+
+  opts.applyRenamedRoot(promoted.root);
+  startWatching(promoted.root, opts.getWin);
+  opts.getWin()?.webContents.send("workspace:renamed", {
+    from: fromDir,
+    to: promoted.root,
+    ticketNumber: promoted.ticketNumber,
+  });
+  return { from: fromDir, to: promoted.root, ticketNumber: promoted.ticketNumber };
+}
 
 export function stopWatching(): void {
   watcher?.close();
   watcher = undefined;
-  if (watchTimer) clearTimeout(watchTimer);
+  if (watchTimer) {
+    clearTimeout(watchTimer);
+    watchTimer = undefined;
+  }
+  pendingChangedPaths.clear();
 }
 
 function startWatching(root: string, getWin: () => BrowserWindow | null): void {
@@ -109,10 +184,18 @@ function startWatching(root: string, getWin: () => BrowserWindow | null): void {
       const rel = filename.split(path.sep).join("/");
       const first = rel.split("/")[0] ?? "";
       if (LIST_SKIP.has(first)) return;
-      // Debounce bursts (saves, formatter runs).
+      pendingChangedPaths.add(rel);
+      // Debounce bursts (saves, formatter runs) without dropping earlier dirty paths.
       if (watchTimer) clearTimeout(watchTimer);
       watchTimer = setTimeout(() => {
-        getWin()?.webContents.send("fs:changed", rel);
+        watchTimer = undefined;
+        const batch = [...pendingChangedPaths];
+        pendingChangedPaths.clear();
+        const win = getWin();
+        if (!win || win.isDestroyed()) return;
+        for (const changed of batch.slice(0, 20)) {
+          win.webContents.send("fs:changed", changed);
+        }
       }, 250);
     });
   } catch {
@@ -122,15 +205,28 @@ function startWatching(root: string, getWin: () => BrowserWindow | null): void {
 
 export function registerFsIpc(
   getRoot: () => string | null,
-  setRoot: (r: string) => void,
+  setRoot: (r: string | null) => void,
   getWin?: () => BrowserWindow | null,
 ): void {
-  const setRootAndWatch = (r: string): void => {
+  const setRootAndWatch = (r: string | null): void => {
+    if (!r) {
+      stopWatching();
+      setRoot(null);
+      return;
+    }
     setRoot(r);
     if (getWin) startWatching(r, getWin);
   };
 
   ipcMain.handle("workspace:getRoot", () => getRoot());
+
+  ipcMain.handle("workspace:clear", () => {
+    const prev = getRoot();
+    if (prev) previousSessionWorkspaceRoot = prev;
+    clearAutoWorkspaceTracking();
+    setRootAndWatch(null);
+    return true;
+  });
 
   ipcMain.handle("workspace:existing", (_e, dirs: unknown) => {
     const list = Array.isArray(dirs) ? dirs.map((item) => String(item)) : [];
@@ -138,29 +234,61 @@ export function registerFsIpc(
   });
 
   ipcMain.handle("workspace:openDialog", async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
-    const result = await dialog.showOpenDialog(win!, {
-      properties: ["openDirectory"],
-    });
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const opts = { properties: ["openDirectory" as const] };
+    const result =
+      win && !win.isDestroyed()
+        ? await dialog.showOpenDialog(win, opts)
+        : await dialog.showOpenDialog(opts);
     if (result.canceled || !result.filePaths[0]) return null;
+    previousSessionWorkspaceRoot = null;
+    clearAutoWorkspaceTracking();
     setRootAndWatch(result.filePaths[0]);
     return result.filePaths[0];
   });
 
-  ipcMain.handle("workspace:openPath", (_e, dirPath: string) => {
+  ipcMain.handle("workspace:openPath", async (_e, dirPath: string) => {
     const abs = path.resolve(dirPath);
+    let st;
+    try {
+      st = await fs.stat(abs);
+    } catch {
+      throw new Error(`工作区目录不存在：${abs}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`目标路径不是文件夹：${abs}`);
+    }
+    previousSessionWorkspaceRoot = null;
+    clearAutoWorkspaceTracking();
     setRootAndWatch(abs);
     return abs;
   });
 
-  ipcMain.handle("workspace:ensureDesktop", (_e, prompt?: string) => {
+  ipcMain.handle("workspace:ensureDesktop", async (_e, prompt?: string) => {
     const current = getRoot();
     if (current) return { root: current, created: false };
     const desktop = app.getPath("desktop");
-    const dir = createDesktopProject(desktop, typeof prompt === "string" ? prompt : "task");
-    setRootAndWatch(dir);
-    getWin?.()?.webContents.send("workspace:changed", dir);
-    return { root: dir, created: true };
+    const promptText = typeof prompt === "string" ? prompt : "task";
+    const browserTicket = await peekActiveBrowserTicketNumber();
+    const detectedTicket = resolveTicketForNewWorkspace(
+      promptText,
+      browserTicket,
+      previousSessionWorkspaceRoot,
+    );
+    const created = createDesktopWorkspace(desktop, promptText, detectedTicket);
+    previousSessionWorkspaceRoot = null;
+    if (created.isTicketWorkspace) {
+      clearAutoWorkspaceTracking();
+    } else {
+      autoPendingRenameRoot = created.dir;
+      pendingQueriedTicket = null;
+    }
+    setRootAndWatch(created.dir);
+    return {
+      root: created.dir,
+      created: true,
+      ticketNumber: created.ticketNumber ?? undefined,
+    };
   });
 
   ipcMain.handle("fs:list", async (_e, rel?: string) => {

@@ -49,7 +49,7 @@ export function mcpArgsSummary(args: Record<string, unknown>): string {
 }
 
 export function assessMcpToolCall(
-  qualifiedName: string,
+  _qualifiedName: string,
   meta: McpListedTool | undefined,
   mode: import("@wanwu/config").PermissionMode,
 ): PermissionVerdict {
@@ -79,7 +79,7 @@ export function assessMcpToolCall(
   return { allow: false, risk, reason, requiresPrompt: true };
 }
 
-export function assessMcpReadResource(uri: string, mode: import("@wanwu/config").PermissionMode): PermissionVerdict {
+export function assessMcpReadResource(uri: string, _mode: import("@wanwu/config").PermissionMode): PermissionVerdict {
   if (!uri.trim()) {
     return { allow: false, risk: "low", reason: "empty resource uri", requiresPrompt: false };
   }

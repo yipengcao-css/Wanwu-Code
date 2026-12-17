@@ -6,7 +6,7 @@ import { parseQualifiedMcpTool } from "../mcp/loadConfig.js";
 import { isMcpBlockedInMode, mcpArgsSummary } from "../mcp/policy.js";
 import { peekMcpRegistry } from "../mcp/registry.js";
 import { isToolAllowedInMode } from "./modeTools.js";
-import { assessToolCall } from "../permission.js";
+import { assessToolCall, isReadOnlyBash } from "../permission.js";
 import type { AgentContext } from "./agentLoop.js";
 import { gateToolCall } from "./permissions.js";
 import { runSubagents } from "./subagents/pool.js";
@@ -16,6 +16,7 @@ import { assertInsideWorkspace, isDirectory } from "./workspacePaths.js";
 import {
   applyEditBlocks,
   toolBash,
+  toolBashAsync,
   toolEdit,
   toolGlob,
   toolGrep,
@@ -26,6 +27,9 @@ import {
   type ToolResult,
 } from "./tools.js";
 import { toolTodo, type TodoItem } from "./todo.js";
+import { toolUpdateFocus, toolUpdateSteps } from "./progressTools.js";
+import { toolCreateArtifact } from "./artifacts.js";
+import { toolAskUser } from "./askUserRpc.js";
 import { recordFileBackup } from "./checkpoints.js";
 
 /** accept-edits / accept-all persist immediately; ask mode proposes for client review. */
@@ -35,7 +39,7 @@ function shouldApplyEdits(ctx: AgentContext): boolean {
 
 function readOriginal(root: string, pathArg: string): string | undefined {
   try {
-    const abs = assertInsideWorkspace(root, pathArg);
+    const abs = assertInsideWorkspace(root, pathArg, { writable: true });
     if (!existsSync(abs) || isDirectory(abs)) return undefined;
     return readFileSync(abs, "utf8");
   } catch {
@@ -106,6 +110,9 @@ async function withHooks(
   argsJson: string,
   run: () => ToolResult | Promise<ToolResult>,
 ): Promise<ToolResult> {
+  if (ctx.config?.managedPolicy?.disableWorkspaceHooks) {
+    return run();
+  }
   const pre = runHooks(ctx.workspaceRoot, "PreToolUse", {
     toolName: name,
     toolArgs: argsJson,
@@ -137,9 +144,6 @@ async function withHooks(
   }
   return result;
 }
-
-const READONLY_BASH =
-  /^(\s)*(ls|pwd|cat|head|tail|rg|grep|find|echo|node -v|pnpm -v|git status|git diff|git log)\b/i;
 
 async function dispatchMcp(
   ctx: AgentContext,
@@ -175,6 +179,7 @@ async function dispatchMcp(
     ctx.permissionMode,
     ctx.workspaceRoot,
     ctx.sessionId,
+    ctx.signal,
   );
   if (!gate.allow) {
     return { ok: false, title: name, text: gate.text ?? "MCP tool denied" };
@@ -261,6 +266,7 @@ export async function dispatchTool(
           ctx.permissionMode,
           ctx.workspaceRoot,
           ctx.sessionId,
+          ctx.signal,
         );
         if (!gate.allow) {
           return { ok: false, title: "Edit", text: gate.text ?? "Edit denied", applied: false };
@@ -299,6 +305,7 @@ export async function dispatchTool(
           ctx.permissionMode,
           ctx.workspaceRoot,
           ctx.sessionId,
+          ctx.signal,
         );
         if (!gate.allow) {
           return { ok: false, title: "Write", text: gate.text ?? "Write denied", applied: false };
@@ -325,22 +332,23 @@ export async function dispatchTool(
       }
       case "Bash": {
         const command = String(args.command ?? "");
-        if (writeBlocked && !READONLY_BASH.test(command)) {
+        if (writeBlocked && !isReadOnlyBash(command)) {
           return {
             ok: false,
             title: "Bash",
             text: `Bash blocked in mode=${mode} (only read-only commands allowed)`,
           };
         }
-        const gate = await gateToolCall("Bash", command, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId);
+        const gate = await gateToolCall("Bash", command, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId, ctx.signal);
         if (!gate.allow) {
           return { ok: false, title: "Bash", text: gate.text ?? "Bash denied" };
         }
-        return toolBash(
+        return toolBashAsync(
           ctx.workspaceRoot,
           command,
           ctx.permissionMode,
           ctx.config?.sandbox ?? "workspace",
+          { preApproved: true, signal: ctx.signal },
         );
       }
       case "Diagnose": {
@@ -367,9 +375,31 @@ export async function dispatchTool(
         const items = Array.isArray(args.items) ? (args.items as TodoItem[]) : [];
         return toolTodo(ctx.workspaceRoot, ctx.sessionId, items);
       }
+      case "UpdateSteps": {
+        return toolUpdateSteps(ctx.sessionId, args.steps);
+      }
+      case "UpdateFocus": {
+        return toolUpdateFocus(ctx.sessionId, args.focus);
+      }
+      case "CreateArtifact": {
+        return toolCreateArtifact(ctx.workspaceRoot, ctx.sessionId, {
+          name: typeof args.name === "string" ? args.name : undefined,
+          title: typeof args.title === "string" ? args.title : undefined,
+          summary: typeof args.summary === "string" ? args.summary : undefined,
+          kind: typeof args.kind === "string" ? args.kind : undefined,
+          content: typeof args.content === "string" ? args.content : undefined,
+          requestFeedback: args.requestFeedback === true,
+        });
+      }
+      case "AskUser": {
+        return toolAskUser(ctx.sessionId, args.questions, ctx.signal);
+      }
       case "WebFetch": {
+        if (ctx.config?.managedPolicy?.disableWebTools) {
+          return { ok: false, title: "WebFetch", text: "Blocked by managed policy: web tools disabled" };
+        }
         const url = String(args.url ?? "");
-        const gate = await gateToolCall("WebFetch", url, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId);
+        const gate = await gateToolCall("WebFetch", url, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId, ctx.signal);
         if (!gate.allow) {
           return { ok: false, title: "WebFetch", text: gate.text ?? "WebFetch denied" };
         }
@@ -377,8 +407,11 @@ export async function dispatchTool(
         return toolWebFetch(url);
       }
       case "WebSearch": {
+        if (ctx.config?.managedPolicy?.disableWebTools) {
+          return { ok: false, title: "WebSearch", text: "Blocked by managed policy: web tools disabled" };
+        }
         const query = String(args.query ?? "");
-        const gate = await gateToolCall("WebSearch", query, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId);
+        const gate = await gateToolCall("WebSearch", query, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId, ctx.signal);
         if (!gate.allow) {
           return { ok: false, title: "WebSearch", text: gate.text ?? "WebSearch denied" };
         }
@@ -386,16 +419,60 @@ export async function dispatchTool(
         return toolWebSearch(query);
       }
       case "Browser": {
-        const url = String(args.url ?? args.path ?? args.action ?? "");
-        const gate = await gateToolCall("Browser", url, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId);
+        if (ctx.config?.managedPolicy?.disableWebTools) {
+          return { ok: false, title: "Browser", text: "Blocked by managed policy: web tools disabled" };
+        }
+        const action = typeof args.action === "string" ? args.action : "read";
+        const targetSummary = [
+          action,
+          typeof args.url === "string" ? args.url : "",
+          typeof args.query === "string" ? args.query : "",
+          typeof args.target === "string" ? args.target : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const gate = await gateToolCall("Browser", targetSummary, ctx.permissionMode, ctx.workspaceRoot, ctx.sessionId, ctx.signal);
         if (!gate.allow) {
           return { ok: false, title: "Browser", text: gate.text ?? "Browser denied" };
         }
         const { toolBrowser } = await import("./browser.js");
         return toolBrowser(ctx.workspaceRoot, {
-          action: typeof args.action === "string" ? args.action : undefined,
+          action,
           url: typeof args.url === "string" ? args.url : undefined,
           path: typeof args.path === "string" ? args.path : undefined,
+          target: typeof args.target === "string" ? args.target : undefined,
+          query: typeof args.query === "string" ? args.query : undefined,
+          text: typeof args.text === "string" ? args.text : undefined,
+          selector: typeof args.selector === "string" ? args.selector : undefined,
+          direction: typeof args.direction === "string" ? args.direction : undefined,
+          waitMs: typeof args.waitMs === "number" ? args.waitMs : undefined,
+          pressEnter: args.pressEnter === true,
+          doubleClick: args.doubleClick === true,
+        });
+      }
+      case "DraftEmail": {
+        const { toolDraftEmail } = await import("./mailTemplates.js");
+        return toolDraftEmail(ctx.workspaceRoot, {
+          template: typeof args.template === "string" ? args.template : undefined,
+          srNumber: typeof args.srNumber === "string" ? args.srNumber : undefined,
+          caseTitle: typeof args.caseTitle === "string" ? args.caseTitle : undefined,
+          subject: typeof args.subject === "string" ? args.subject : undefined,
+          to: typeof args.to === "string" ? args.to : undefined,
+          cc: typeof args.cc === "string" ? args.cc : undefined,
+          customerName: typeof args.customerName === "string" ? args.customerName : undefined,
+          engineerName: typeof args.engineerName === "string" ? args.engineerName : undefined,
+          severity: typeof args.severity === "string" ? args.severity : undefined,
+          issueDefinition: typeof args.issueDefinition === "string" ? args.issueDefinition : undefined,
+          issueScope: typeof args.issueScope === "string" ? args.issueScope : undefined,
+          initialFeedback: typeof args.initialFeedback === "string" ? args.initialFeedback : undefined,
+          actionPlan: typeof args.actionPlan === "string" ? args.actionPlan : undefined,
+          msTicketId: typeof args.msTicketId === "string" ? args.msTicketId : undefined,
+          body: typeof args.body === "string" ? args.body : undefined,
+          html: typeof args.html === "string" ? args.html : undefined,
+          signature: typeof args.signature === "string" ? args.signature : undefined,
+          missingFields: Array.isArray(args.missingFields)
+            ? args.missingFields.map((x) => String(x))
+            : undefined,
         });
       }
       case "Debug": {
@@ -432,6 +509,7 @@ export async function dispatchTool(
           permissionMode: ctx.permissionMode,
           config: ctx.config,
           concurrency,
+          signal: ctx.signal,
         });
         return { ok: true, title: "Task", text: result.aggregateText };
       }
@@ -453,6 +531,7 @@ export async function dispatchTool(
           ctx.permissionMode,
           ctx.workspaceRoot,
           ctx.sessionId,
+          ctx.signal,
         );
         if (!gate.allow) {
           return { ok: false, title: "McpReadResource", text: gate.text ?? "McpReadResource denied" };
@@ -586,7 +665,7 @@ export function dispatchToolSync(
     }
     case "Bash": {
       const command = String(args.command ?? "");
-      if (writeBlocked && !READONLY_BASH.test(command)) {
+      if (writeBlocked && !isReadOnlyBash(command)) {
         result = {
           ok: false,
           title: "Bash",
@@ -605,6 +684,25 @@ export function dispatchToolSync(
     case "Todo": {
       const items = Array.isArray(args.items) ? (args.items as TodoItem[]) : [];
       result = toolTodo(ctx.workspaceRoot, ctx.sessionId, items);
+      break;
+    }
+    case "UpdateSteps": {
+      result = toolUpdateSteps(ctx.sessionId, args.steps);
+      break;
+    }
+    case "UpdateFocus": {
+      result = toolUpdateFocus(ctx.sessionId, args.focus);
+      break;
+    }
+    case "CreateArtifact": {
+      result = toolCreateArtifact(ctx.workspaceRoot, ctx.sessionId, {
+        name: typeof args.name === "string" ? args.name : undefined,
+        title: typeof args.title === "string" ? args.title : undefined,
+        summary: typeof args.summary === "string" ? args.summary : undefined,
+        kind: typeof args.kind === "string" ? args.kind : undefined,
+        content: typeof args.content === "string" ? args.content : undefined,
+        requestFeedback: args.requestFeedback === true,
+      });
       break;
     }
     case "WebFetch":

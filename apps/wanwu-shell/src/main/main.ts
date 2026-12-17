@@ -2,12 +2,18 @@ import {
   app,
   BrowserWindow,
   Menu,
-  globalShortcut,
   nativeTheme,
+  session,
+  shell,
 } from "electron";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { registerFsIpc } from "./ipc/fs.js";
+import {
+  finalizeAutoTicketWorkspace,
+  noteQueriedTicketNumber,
+  registerFsIpc,
+  stopWatching,
+} from "./ipc/fs.js";
 import { disposeAcp, onWorkspaceRootChanged, registerAcpIpc } from "./ipc/acp.js";
 import {
   disposeLsp,
@@ -23,6 +29,15 @@ import { registerProblemsIpc } from "./ipc/problems.js";
 import { registerCkptIpc } from "./ipc/ckpt.js";
 import { registerMediaIpc } from "./ipc/media.js";
 import { registerSkillsIpc } from "./ipc/skills.js";
+import {
+  attachBrowserWebContentsHandlers,
+  disposeBrowserPopups,
+  onBrowserTicketDetected,
+  registerBrowserIpc,
+} from "./ipc/browser.js";
+import { registerMailIpc } from "./ipc/mail.js";
+import { registerKustoIpc } from "./ipc/kusto.js";
+import { disposeVoice, registerVoiceIpc } from "./ipc/voice.js";
 import { ensureUserSkillPackInstalled } from "./skillPackInstall.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -42,9 +57,15 @@ function send(channel: string): void {
 function wireWindowHotkeys(win: BrowserWindow): void {
   win.webContents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown") return;
+    const key = input.key.toLowerCase();
+    // Alt+V toggles Antigravity-style voice dictation inside Agent Studio
+    if (input.alt && !input.control && !input.meta && !input.shift && key === "v") {
+      event.preventDefault();
+      send("shell:toggle-voice");
+      return;
+    }
     const mod = input.control || input.meta;
     if (!mod) return;
-    const key = input.key.toLowerCase();
     if (key === "i" && !input.alt && !input.shift) {
       event.preventDefault();
       send("shell:focus-agent");
@@ -69,11 +90,23 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      webviewTag: true,
     },
   });
 
   Menu.setApplicationMenu(null);
   wireWindowHotkeys(mainWindow);
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+        void shell.openExternal(parsed.toString()).catch(() => undefined);
+      }
+    } catch {
+      /* ignore invalid URLs */
+    }
+    return { action: "deny" };
+  });
 
   const devUrl = process.env.WANWU_SHELL_DEV_URL;
   if (devUrl) {
@@ -114,12 +147,31 @@ function createWindow(): void {
   });
 
   mainWindow.on("closed", () => {
+    disposeBrowserPopups();
     mainWindow = null;
   });
 }
 
+app.on("web-contents-created", (_event, contents) => {
+  if (contents.getType() !== "webview") return;
+  attachBrowserWebContentsHandlers(contents);
+});
+
 app.whenReady().then(() => {
   ensureUserSkillPackInstalled();
+  // Grant microphone capture only to the main Wanwu shell renderer (never external webviews).
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
+    const isMainApp = Boolean(mainWindow && wc === mainWindow.webContents);
+    if (isMainApp && permission === "media") {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+  session.defaultSession.setPermissionCheckHandler((wc, permission) => {
+    const isMainApp = Boolean(mainWindow && wc === mainWindow.webContents);
+    return isMainApp && permission === "media";
+  });
   registerFsIpc(
     () => workspaceRoot,
     (r) => {
@@ -141,9 +193,37 @@ app.whenReady().then(() => {
   registerCkptIpc(() => workspaceRoot);
   registerMediaIpc(() => workspaceRoot);
   registerSkillsIpc(() => workspaceRoot);
+  registerBrowserIpc(
+    () => workspaceRoot,
+    () => mainWindow,
+  );
+  onBrowserTicketDetected((ticket) => noteQueriedTicketNumber(ticket, 1));
+  registerMailIpc(
+    () => workspaceRoot,
+    () => mainWindow,
+  );
+  registerKustoIpc();
+  registerVoiceIpc(
+    () => workspaceRoot,
+    () => mainWindow,
+  );
   registerAcpIpc(
     () => workspaceRoot,
     () => mainWindow,
+    () =>
+      finalizeAutoTicketWorkspace({
+        getRoot: () => workspaceRoot,
+        beforeRename: () => {
+          disposeAcp();
+          disposeTerm();
+        },
+        applyRenamedRoot: (nextRoot) => {
+          const prev = workspaceRoot;
+          onWorkspaceRootChangedForLsp(prev, nextRoot);
+          workspaceRoot = nextRoot;
+        },
+        getWin: () => mainWindow,
+      }),
   );
   registerLspIpc(
     () => workspaceRoot,
@@ -156,23 +236,16 @@ app.whenReady().then(() => {
 
   createWindow();
 
-  // Best-effort global shortcuts (may fail if grabbed elsewhere)
-  try {
-    globalShortcut.register("CommandOrControl+I", () => send("shell:focus-agent"));
-    globalShortcut.register("CommandOrControl+`", () => send("shell:toggle-terminal"));
-  } catch {
-    /* ignore */
-  }
-
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
 app.on("window-all-closed", () => {
+  stopWatching();
   disposeAcp();
   disposeLsp();
   disposeTerm();
-  globalShortcut.unregisterAll();
+  disposeVoice();
   if (process.platform !== "darwin") app.quit();
 });

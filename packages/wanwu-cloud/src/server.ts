@@ -1,7 +1,16 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+
+const SAFE_WORKSPACE_ID = /^ws_[0-9a-f]{4,32}$/;
+const SAFE_TASK_ID = /^[A-Za-z0-9._-]{1,128}$/;
+const MAX_REQUEST_BODY_BYTES = 50 * 1024 * 1024;
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
 import { FileCloudClient } from "./client.js";
 import { runCloudTaskLocally } from "./runner.js";
 import { loadTask } from "./store.js";
@@ -31,9 +40,17 @@ function auth(req: IncomingMessage, token: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BYTES): Promise<string> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let total = 0;
+  for await (const c of req) {
+    const buf = c as Buffer;
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new Error("request body too large");
+    }
+    chunks.push(buf);
+  }
   return Buffer.concat(chunks).toString("utf8");
 }
 
@@ -58,7 +75,12 @@ export function startCloudServer(opts: CloudServerOptions): ReturnType<typeof cr
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
 
     if (req.method === "POST" && url.pathname === "/v1/tasks") {
-      const bodyText = await readBody(req);
+      let bodyText: string;
+      try {
+        bodyText = await readBody(req);
+      } catch {
+        return json(res, 413, { error: "request body too large" });
+      }
       let body: { prompt?: string; snapshotBase64?: string; snapshotSha256?: string };
       try {
         body = JSON.parse(bodyText || "{}") as typeof body;
@@ -121,7 +143,14 @@ export function startCloudServer(opts: CloudServerOptions): ReturnType<typeof cr
       if (!ws) {
         return json(res, 400, { error: "ws query param required" });
       }
-      const repoRoot = join(dataDir, "workspaces", ws);
+      if (!SAFE_WORKSPACE_ID.test(ws) || !SAFE_TASK_ID.test(id)) {
+        return json(res, 400, { error: "invalid workspace or task id" });
+      }
+      const workspacesRoot = join(dataDir, "workspaces");
+      const repoRoot = join(workspacesRoot, ws);
+      if (!isInsideRoot(workspacesRoot, repoRoot)) {
+        return json(res, 400, { error: "invalid workspace path" });
+      }
       const task = loadTask(repoRoot, id);
       if (!task) {
         return json(res, 404, { error: "not found" });

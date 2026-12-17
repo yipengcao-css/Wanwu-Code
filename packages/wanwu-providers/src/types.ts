@@ -47,6 +47,10 @@ export interface Usage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** Prompt tokens served from provider KV/prompt cache (when reported). */
+  cacheReadTokens?: number;
+  /** Prompt tokens written into provider prompt cache (Anthropic). */
+  cacheCreationTokens?: number;
 }
 
 export interface ChatResponse {
@@ -107,6 +111,7 @@ export interface CompleteChatOptions {
   providerId?: ProviderId;
   fetchImpl?: FetchLike;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
 }
 
 export interface StreamChatOptions extends CompleteChatOptions {

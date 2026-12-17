@@ -1,10 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as readline from "node:readline";
+import { minimalBashEnv } from "../native/tools.js";
 import type { McpClient, McpServerConfig, McpTool } from "./types.js";
 
 type Pending = {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 /**
@@ -29,20 +31,31 @@ export class McpStdioClient implements McpClient {
     if (!this.config.command) {
       throw new Error(`mcp server ${this.config.name} has no command (use url for HTTP)`);
     }
+    const baseEnv = process.env.WANWU_MCP_ENV === "full" ? process.env : minimalBashEnv(process.env);
     this.child = spawn(this.config.command, this.config.args ?? [], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...this.config.env },
+      env: { ...baseEnv, ...this.config.env },
       shell: process.platform === "win32",
+      windowsHide: true,
     });
     this.rl = readline.createInterface({ input: this.child.stdout });
     this.rl.on("line", (line) => this.onLine(line));
     this.child.stderr?.on("data", (buf: Buffer) => {
       process.stderr.write(`[mcp:${this.config.name}] ${buf.toString("utf8")}`);
     });
-    this.child.on("exit", () => {
+    const rejectAll = (reason: string) => {
       this.closed = true;
-      for (const [, p] of this.pending) p.reject(new Error(`mcp server ${this.config.name} exited`));
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error(reason));
+      }
       this.pending.clear();
+    };
+    this.child.on("error", (err) => {
+      rejectAll(`mcp server ${this.config.name} error: ${err.message}`);
+    });
+    this.child.on("exit", () => {
+      rejectAll(`mcp server ${this.config.name} exited`);
     });
 
     await this.request("initialize", {
@@ -101,6 +114,11 @@ export class McpStdioClient implements McpClient {
 
   dispose(): void {
     this.closed = true;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`mcp server ${this.config.name} disposed`));
+    }
+    this.pending.clear();
     try {
       this.rl?.close();
     } catch {
@@ -124,19 +142,22 @@ export class McpStdioClient implements McpClient {
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.write({ jsonrpc: "2.0", id, method, params });
-      setTimeout(() => {
+      const timeoutMs = method === "tools/call" ? 120_000 : 30_000;
+      const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           reject(new Error(`mcp ${this.config.name} ${method} timed out`));
         }
-      }, 30_000);
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.write({ jsonrpc: "2.0", id, method, params });
     });
   }
 
   private write(msg: unknown): void {
-    this.child?.stdin.write(`${JSON.stringify(msg)}\n`);
+    if (this.child?.stdin && !this.child.stdin.destroyed) {
+      this.child.stdin.write(`${JSON.stringify(msg)}\n`);
+    }
   }
 
   private onLine(line: string): void {
@@ -150,6 +171,7 @@ export class McpStdioClient implements McpClient {
     if (typeof msg.id === "number" && this.pending.has(msg.id)) {
       const p = this.pending.get(msg.id)!;
       this.pending.delete(msg.id);
+      clearTimeout(p.timer);
       if (msg.error) {
         const e = msg.error as { message?: string };
         p.reject(new Error(e.message ?? "MCP error"));

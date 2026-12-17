@@ -1,10 +1,10 @@
 import { ipcMain } from "electron";
-import { scanWorkspaceProblems } from "../workspaceProblems.js";
+import { scanWorkspaceProblemsAsync } from "../workspaceProblems.js";
 
 export function registerProblemsIpc(getRoot: () => string | null): void {
-  ipcMain.handle("problems:scan", () => {
+  ipcMain.handle("problems:scan", async () => {
     const root = getRoot();
     if (!root) return { available: false, problems: [], note: "" };
-    return scanWorkspaceProblems(root);
+    return scanWorkspaceProblemsAsync(root);
   });
 }

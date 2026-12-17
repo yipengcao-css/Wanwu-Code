@@ -3,10 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  collectFilePaths,
   collectImagePaths,
   normalizeImageMediaType,
   normalizePromptText,
   resolvePromptAttachments,
+  resolvePromptFileContext,
 } from "./promptAttachments.js";
 
 describe("promptAttachments", () => {
@@ -42,5 +44,26 @@ describe("promptAttachments", () => {
   it("normalizes jpg alias", () => {
     expect(normalizeImageMediaType("image/jpg")).toBe("image/jpeg");
     expect(normalizeImageMediaType("application/pdf")).toBeUndefined();
+  });
+
+  it("resolves attached non-image files from workspace and WANWU_ATTACHMENTS_DIR", () => {
+    const ws = mkdtempSync(join(tmpdir(), "wanwu-att-ws-"));
+    const attDir = mkdtempSync(join(tmpdir(), "wanwu-att-user-"));
+    writeFileSync(join(ws, "notes.txt"), "VPN tunnel error 502\n", "utf8");
+    const extFile = join(attDir, "20261217-trace.log");
+    writeFileSync(extFile, "ERROR: handshake timeout on peer 10.0.0.1\n", "utf8");
+    const prev = process.env.WANWU_ATTACHMENTS_DIR;
+    process.env.WANWU_ATTACHMENTS_DIR = attDir;
+    try {
+      expect(collectFilePaths({ files: ["notes.txt", "", 42] })).toEqual(["notes.txt"]);
+      const resolved = resolvePromptFileContext(ws, { files: ["notes.txt", extFile] });
+      expect(resolved.contextBlock).toContain("[ATTACHED_FILES]");
+      expect(resolved.contextBlock).toContain("VPN tunnel error 502");
+      expect(resolved.contextBlock).toContain("handshake timeout on peer 10.0.0.1");
+      expect(resolved.contextBlock).toContain("[/ATTACHED_FILES]");
+    } finally {
+      if (prev === undefined) delete process.env.WANWU_ATTACHMENTS_DIR;
+      else process.env.WANWU_ATTACHMENTS_DIR = prev;
+    }
   });
 });

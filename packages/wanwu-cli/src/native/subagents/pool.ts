@@ -63,7 +63,16 @@ export async function runSubagents(
   });
 
   const aggregateText = finalResults
-    .map((r) => `## ${r.name} (${r.kind})\n\n${r.summary}`)
+    .map((r) => {
+      const meta = [
+        r.branch ? `branch: ${r.branch}` : "",
+        r.worktree ? `worktree: ${r.worktree}` : "",
+        r.diffSummary ? `changes:\n${r.diffSummary}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return `## ${r.name} (${r.kind})\n\n${r.summary}${meta ? `\n\n${meta}` : ""}`;
+    })
     .join("\n\n---\n\n");
 
   return { results: finalResults, aggregateText };

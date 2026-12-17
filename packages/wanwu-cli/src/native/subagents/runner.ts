@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import type { ChatMessage } from "@wanwu/providers";
+import { disposeMcpRegistry } from "../../mcp/registry.js";
 import { runLlmAgentLoop } from "../llmAgentLoop.js";
 import { clampTurnBudget } from "../turnBudget.js";
 import { runPlanAsync } from "../../plan.js";
@@ -10,11 +12,29 @@ import { createSubagentWorktree } from "./worktree.js";
 
 let counter = 0;
 
+function inspectWorktreeDiff(worktreePath: string): { hasChanges: boolean; summary?: string } {
+  const status = spawnSync("git", ["status", "--short"], {
+    cwd: worktreePath,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  const statusText = (status.stdout ?? "").trim();
+  if (!statusText) return { hasChanges: false };
+  const stat = spawnSync("git", ["diff", "--stat"], {
+    cwd: worktreePath,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  const statText = (stat.stdout ?? "").trim();
+  const combined = [statusText, statText].filter(Boolean).join("\n").slice(0, 1500);
+  return { hasChanges: true, summary: combined };
+}
+
 export async function runSubagent(
   spec: SubagentSpec,
   opts: SubagentRunOptions,
 ): Promise<SubagentResult> {
-  const id = `sub-${++counter}`;
+  const id = `sub-${Date.now().toString(36)}-${++counter}-${Math.random().toString(36).slice(2, 5)}`;
   const name = spec.name ?? spec.kind;
   const policy = policyFor(spec.kind);
 
@@ -82,7 +102,7 @@ export async function runSubagent(
 
   try {
     if (spec.kind === "plan") {
-      const planPath = await runPlanAsync(spec.prompt, opts.workspaceRoot);
+      const planPath = await runPlanAsync(spec.prompt, opts.workspaceRoot, { quiet: true });
       const summary = `Plan written: ${planPath}`;
       emitSubagentComplete(opts.parentSessionId, id, spec.kind, name, summary, true);
       runHooks(opts.workspaceRoot, "SubagentEnd", {
@@ -111,12 +131,18 @@ export async function runSubagent(
         step: room === 0 ? 0 : Math.min(8, room),
       }),
       fetchImpl: opts.fetchImpl,
+      signal: opts.signal,
       history: [],
       // Fixture fetchImpls return JSON, not SSE — keep them on the complete path.
       stream: opts.fetchImpl ? false : undefined,
     });
 
     const summary = out.text || "(no text output)";
+    const diff = wt?.branch ? inspectWorktreeDiff(wt.path) : { hasChanges: false };
+    let keepWorktree = diff.hasChanges;
+    if (wt?.branch && !keepWorktree) {
+      wt.cleanup();
+    }
     emitSubagentComplete(opts.parentSessionId, id, spec.kind, name, summary, true);
     runHooks(opts.workspaceRoot, "SubagentEnd", {
       sessionId: opts.parentSessionId,
@@ -133,11 +159,16 @@ export async function runSubagent(
       summary,
       toolsUsed: out.toolsUsed,
       history: out.messages.filter((m) => m.role !== "system"),
-      worktree: wt?.path,
-      branch: wt?.branch,
+      worktree: keepWorktree ? wt?.path : undefined,
+      branch: keepWorktree ? wt?.branch : undefined,
+      diffSummary: diff.summary,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const diff = wt?.branch ? inspectWorktreeDiff(wt.path) : { hasChanges: false };
+    if (wt?.branch && !diff.hasChanges) {
+      wt.cleanup();
+    }
     emitSubagentComplete(opts.parentSessionId, id, spec.kind, name, msg, false);
     runHooks(opts.workspaceRoot, "SubagentEnd", {
       sessionId: opts.parentSessionId,
@@ -155,10 +186,13 @@ export async function runSubagent(
       toolsUsed: [],
       history: [] as ChatMessage[],
       error: msg,
-      worktree: wt?.path,
-      branch: wt?.branch,
+      worktree: diff.hasChanges ? wt?.path : undefined,
+      branch: diff.hasChanges ? wt?.branch : undefined,
+      diffSummary: diff.summary,
     };
   } finally {
-    // Keep worktree for review; cleanup is explicit via parent/CLI.
+    if (wt?.path && wt.path !== opts.workspaceRoot) {
+      disposeMcpRegistry(wt.path);
+    }
   }
 }

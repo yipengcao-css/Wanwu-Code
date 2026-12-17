@@ -18,8 +18,71 @@ function envNumber(name: string, fallback: number): number {
   return Number.isFinite(v) && v >= 0 ? v : fallback;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseRetryAfterMs(res: Response): number | undefined {
+  const raw = res.headers.get("retry-after")?.trim();
+  if (!raw) return undefined;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(secs * 1000, 60_000);
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? Math.min(delta, 60_000) : 0;
+  }
+  return undefined;
+}
+
+/** Read next chunk from a ReadableStream with caller abort + per-chunk idle timeout. */
+export async function readStreamChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  opts?: { signal?: AbortSignal; idleTimeoutMs?: number },
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  if (opts?.signal?.aborted) {
+    await reader.cancel().catch(() => undefined);
+    throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("aborted");
+  }
+  const idleMs = opts?.idleTimeoutMs ?? envNumber("WANWU_STREAM_IDLE_MS", 90_000);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<{ done: boolean; value?: Uint8Array }>((resolve, reject) => {
+      if (idleMs > 0) {
+        timer = setTimeout(() => {
+          void reader.cancel().catch(() => undefined);
+          reject(new Error(`stream idle timeout after ${idleMs}ms`));
+        }, idleMs);
+      }
+      if (opts?.signal) {
+        onAbort = () => {
+          void reader.cancel().catch(() => undefined);
+          reject(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("aborted"));
+        };
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      reader.read().then(resolve, reject);
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort && opts?.signal) opts.signal.removeEventListener("abort", onAbort);
+  }
 }
 
 function backoffMs(attempt: number, base: number): number {
@@ -62,8 +125,9 @@ export async function fetchWithRetry(
     try {
       const res = await fetchImpl(url, { ...init, signal: controller.signal });
       if (!res.ok && RETRYABLE_STATUS.has(res.status) && attempt < retries) {
+        const retryAfter = res.status === 429 ? parseRetryAfterMs(res) : undefined;
         await res.arrayBuffer().catch(() => undefined); // drain before retry
-        await sleep(backoffMs(attempt, base));
+        await sleep(retryAfter ?? backoffMs(attempt, base), opts?.signal);
         attempt += 1;
         continue;
       }
@@ -71,7 +135,7 @@ export async function fetchWithRetry(
     } catch (err) {
       if (opts?.signal?.aborted) throw err;
       if (attempt >= retries) throw err;
-      await sleep(backoffMs(attempt, base));
+      await sleep(backoffMs(attempt, base), opts?.signal);
       attempt += 1;
     } finally {
       clearTimeout(timer);

@@ -15,7 +15,18 @@ export function planSessionBind(
 }
 
 export function isUnknownSessionError(message: string): boolean {
-  return /unknown session/i.test(message);
+  return /(?:unknown session|session not found)/i.test(message);
+}
+
+/**
+ * When binding a session without a requested id (`plan === "create"`),
+ * ALWAYS mint a brand-new ACP session — never silently reuse a previous session's history.
+ */
+export function shouldCreateFreshSession(
+  plan: SessionBindPlan,
+  currentSessionId: string | undefined,
+): boolean {
+  return plan === "create" || plan === "load" || !currentSessionId;
 }
 
 /**

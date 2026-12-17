@@ -5,11 +5,15 @@ export const WANWU_TOOL_SPECS: ToolSpec[] = [
   {
     name: "Read",
     description:
-      "Read a UTF-8 text file inside the workspace. Output is line-numbered (NNNNNN|text). Use offset/limit for large files.",
+      "Read a file inside the workspace, user attachments (~/.wanwu/attachments), or browser downloads (~/.wanwu/browser-downloads). Supports UTF-8/UTF-16/GBK text & logs (line-numbered NNNNNN|text), images (.png/.jpg/.webp/.gif/.bmp for visual inspection), and attachments (.docx/.xlsx/.pptx/.pdf/.zip). Use offset/limit for large text files.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative path from workspace root" },
+        path: {
+          type: "string",
+          description:
+            "Relative path from workspace root, or absolute/tilde path under ~/.wanwu/attachments, ~/.wanwu/browser-downloads, or skill packs",
+        },
         offset: { type: "number", description: "1-based start line (optional pagination)" },
         limit: { type: "number", description: "Max lines to return (default 200 when offset/limit set)" },
       },
@@ -149,6 +153,90 @@ export const WANWU_TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: "UpdateSteps",
+    description:
+      "Show the user a live sticky progress checklist for multi-step work (3-12 steps). Send the full ordered list every call, marking the active step in_progress and finished ones done/skipped/failed.",
+    parameters: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string", description: "Short imperative step title (2-8 words)" },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "done", "skipped", "failed"],
+              },
+            },
+            required: ["title", "status"],
+          },
+        },
+      },
+      required: ["steps"],
+    },
+  },
+  {
+    name: "UpdateFocus",
+    description:
+      "Update the concise live status pill shown above the chat stream while executing multi-step tool calls (e.g. '查询 Kusto VPN 网关连接日志' or '运行全仓类型检查').",
+    parameters: {
+      type: "object",
+      properties: {
+        focus: { type: "string", description: "Concise status phrase describing current phase" },
+      },
+      required: ["focus"],
+    },
+  },
+  {
+    name: "CreateArtifact",
+    description:
+      "Create a structured Markdown artifact under .wanwu/artifacts/<name>.md and display it as an interactive card + full document viewer in the UI. Use for implementation plans (kind='plan', requestFeedback=true for 1-click Proceed approval), ticket RCA reports (kind='rca'), audit reports (kind='report'), or long specs (kind='doc'). Supports GFM tables, code blocks, and GitHub alerts (> [!NOTE] / [!IMPORTANT] / [!WARNING]).",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Artifact file name (e.g. implementation_plan.md or rca_5329.md)" },
+        title: { type: "string", description: "Display title of the artifact" },
+        summary: { type: "string", description: "1-2 sentence summary shown on the inline card" },
+        kind: { type: "string", enum: ["plan", "report", "rca", "doc"], description: "Artifact category" },
+        content: { type: "string", description: "Full Markdown document contents" },
+        requestFeedback: {
+          type: "boolean",
+          description: "Set true for executable plans so the user gets a primary '批准并执行' button",
+        },
+      },
+      required: ["title", "content"],
+    },
+  },
+  {
+    name: "AskUser",
+    description:
+      "Ask the user 1-6 structured multiple-choice questions via an interactive card in the desktop UI (automatically includes an '其他' free-text option). Put the recommended option first with '(推荐)' prefix. Use when requirements, scope, or trade-offs are ambiguous instead of guessing.",
+    parameters: {
+      type: "object",
+      properties: {
+        questions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              question: { type: "string", description: "Clear, concise question" },
+              options: {
+                type: "array",
+                items: { type: "string" },
+                description: "Choice labels (put recommended option first with '(推荐)')",
+              },
+              isMultiSelect: { type: "boolean", description: "Allow selecting multiple options" },
+            },
+            required: ["question", "options"],
+          },
+        },
+      },
+      required: ["questions"],
+    },
+  },
+  {
     name: "WebFetch",
     description: "Fetch an http(s) URL and return its text content (HTML is stripped to text).",
     parameters: {
@@ -174,17 +262,94 @@ export const WANWU_TOOL_SPECS: ToolSpec[] = [
   {
     name: "Browser",
     description:
-      "Browser: navigate an http(s) URL, snapshot headings/links/controls, click a link or button by visible text, type into a named field, or screenshot (Chrome if WANWU_BROWSER_BIN / system chrome exists; otherwise writes a text snapshot). Click follows links with a new fetch. Button clicks and typed fields are recorded on the page; page JavaScript is not executed. Call navigate before snapshot/click/type/screenshot.",
+      "Operate or read the live multi-tab built-in browser panel (supports multiple tabs sharing persisted SSO login, real JS-rendered intranet pages, Shadow DOM, same-origin & cross-origin iframes, redirect/popup download links, and automatic silent attachment downloads). Multi-tab actions: use action='tabs' to list open tabs, action='new_tab' (with optional url) to open a new page without leaving the current tab, action='switch_tab' (target='1'/'2' or title/URL/ticket suffix like '5329') to switch tabs, and action='close_tab' to close a tab. Fast-path fuzzy matching: when the user gives a partial ticket suffix (e.g. '5329' for '20261215435329') or fuzzy keywords (e.g. '沃尔沃 WAF'), call action='click' with target='5329' directly (it auto-matches suffix/substring/row context, clicks, waits for DOM settle or new-tab open, and returns the opened detail page in 1 step!) or action='find' with query='5329' to inspect candidates. Attachments workflow: to fetch case attachments, click target='TOOLKIT' then click target='获取附件' (or specific attachment/download link — redirect/new-tab download links are followed automatically with SSO cookies and saved without any Save-As dialog, or call action='download' with url/target directly) — exact local file path(s) are returned in the tool output (or list them via action='downloads'); then call Read({ path }) to visually inspect images or parse files/logs/docs/zips. Use action='read' (optionally with query) to read the active tab. If not on the current page, use action='type' with target='搜索框', text='5329', pressEnter=true in 1 step. If a login/SSO/CAPTCHA screen appears, stop and ask the user to sign in inside the browser panel.",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["navigate", "snapshot", "screenshot", "click", "type"] },
-        url: { type: "string", description: "Required for navigate" },
+        action: {
+          type: "string",
+          enum: [
+            "read",
+            "find",
+            "downloads",
+            "download",
+            "tabs",
+            "new_tab",
+            "switch_tab",
+            "close_tab",
+            "navigate",
+            "snapshot",
+            "click",
+            "type",
+            "scroll",
+            "wait",
+            "screenshot",
+          ],
+        },
+        url: { type: "string", description: "Target http(s) URL (for navigate, new_tab, or download)" },
+        query: {
+          type: "string",
+          description: "Fuzzy search keyword or partial ticket suffix (e.g. '5329' or '沃尔沃 WAF') for find/read",
+        },
+        target: {
+          type: "string",
+          description:
+            "Element ref (e.g. e1, m1), partial/full ticket number ('5329'), fuzzy text, or '搜索框' for click/type",
+        },
+        selector: { type: "string", description: "Optional CSS selector for click/type/wait" },
+        text: { type: "string", description: "Text to type (for type) or text to wait for (for wait)" },
+        pressEnter: {
+          type: "boolean",
+          description: "Set true with action='type' to submit/trigger search immediately in one step",
+        },
+        doubleClick: {
+          type: "boolean",
+          description: "Set true with action='click' when a grid row requires double-click to open",
+        },
+        direction: { type: "string", enum: ["down", "up", "top", "bottom"], description: "Scroll direction" },
+        waitMs: { type: "number", description: "Wait timeout in ms (default 5000)" },
         path: { type: "string", description: "Workspace-relative PNG path for screenshot" },
-        target: { type: "string", description: "Link text, href, or field name for click/type" },
-        text: { type: "string", description: "Value to type" },
       },
       required: ["action"],
+    },
+  },
+  {
+    name: "DraftEmail",
+    description:
+      "Render a formatted corporate support email draft with live HTML preview, one-click rich-text copy, Outlook direct draft launch, and .eml export (X-Unsent: 1). Templates: 'sev-a' (Sev A 中文首响+红色商业影响框), 'sev-b' (Sev B 中文首响), 'sev-c' (Sev C 中文首响), 'convert-en' (英文升级转微软技术团队), 'custom' (通用自定义邮件). Always extract real values from the browser page or user prompt; NEVER copy internal ticket comment boilerplate like '本案例有附件注意查看' or 'OrgId:xxxxx' into the email — analyze and summarize the actual technical issue from the comment (and attachments if read). NEVER fabricate missing info — list missing items in missingFields.",
+    parameters: {
+      type: "object",
+      properties: {
+        template: {
+          type: "string",
+          enum: ["sev-a", "sev-b", "sev-c", "convert-en", "custom"],
+          description: "Email template id",
+        },
+        srNumber: { type: "string", description: "Service request number (e.g. 20261214435062)" },
+        caseTitle: { type: "string", description: "Case title for Subject SR_<srNumber>_<caseTitle>" },
+        subject: { type: "string", description: "Optional full subject override" },
+        to: { type: "string", description: "Recipient email(s), separated by ';'" },
+        cc: { type: "string", description: "Additional CC email(s); user's configured default CC is auto-merged" },
+        customerName: { type: "string", description: "Customer name for greeting" },
+        engineerName: { type: "string", description: "Support engineer name (optional, uses default profile)" },
+        severity: { type: "string", description: "Severity level A / B / C (used for convert-en SLA notice)" },
+        issueDefinition: {
+          type: "string",
+          description:
+            "Analyzed issue definition / customer description & resource info (omit boilerplate like '本案例有附件注意查看' and 'OrgId:xxxxx')",
+        },
+        issueScope: { type: "string", description: "Concise case scope summary" },
+        initialFeedback: { type: "string", description: "Initial investigation feedback (optional for Sev A/B/C)" },
+        msTicketId: { type: "string", description: "Microsoft escalated ticket number (for convert-en)" },
+        actionPlan: { type: "string", description: "Optional custom Action Plan override (for convert-en)" },
+        body: { type: "string", description: "Plain body content (for custom template)" },
+        missingFields: {
+          type: "array",
+          items: { type: "string" },
+          description: "List of fields not found on the page that need human fill-in",
+        },
+      },
+      required: ["template"],
     },
   },
   {

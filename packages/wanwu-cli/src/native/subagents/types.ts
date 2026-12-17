@@ -24,6 +24,7 @@ export interface SubagentRunOptions {
   config: WanwuConfig;
   concurrency?: number;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface SubagentResult {
@@ -39,6 +40,8 @@ export interface SubagentResult {
   /** Isolated worktree path for coder subagents */
   worktree?: string;
   branch?: string;
+  /** Summary of git changes produced inside the coder worktree (when any). */
+  diffSummary?: string;
 }
 
 export interface SubagentBatchResult {

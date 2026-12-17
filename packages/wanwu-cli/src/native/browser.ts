@@ -2,11 +2,27 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { fetchWithRetry, type FetchLike } from "@wanwu/providers";
-import { htmlToText } from "./web.js";
+import { checkSafeWebUrl, htmlToText } from "./web.js";
 import { assertInsideWorkspace } from "./workspacePaths.js";
+import { callHostBrowser, isHostBrowserEnabled } from "./hostBrowserRpc.js";
 import type { ToolResult } from "./tools.js";
 
-export type BrowserAction = "navigate" | "snapshot" | "screenshot" | "click" | "type";
+export type BrowserAction =
+  | "read"
+  | "find"
+  | "downloads"
+  | "download"
+  | "tabs"
+  | "new_tab"
+  | "switch_tab"
+  | "close_tab"
+  | "navigate"
+  | "snapshot"
+  | "screenshot"
+  | "click"
+  | "type"
+  | "scroll"
+  | "wait";
 
 export interface BrowserPage {
   url: string;
@@ -22,15 +38,6 @@ const pages = new Map<string, BrowserPage>();
 
 const MAX_HTML = 400_000;
 const SNAPSHOT_CHARS = 12_000;
-
-function isHttpUrl(url: string): boolean {
-  try {
-    const u = new URL(url);
-    return u.protocol === "http:" || u.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
 
 function extractTitle(html: string): string {
   return html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, " ").trim() ?? "";
@@ -137,10 +144,16 @@ async function fetchPage(
   url: string,
   fetchImpl?: FetchLike,
 ): Promise<{ html: string; title: string; text: string }> {
+  const safe = checkSafeWebUrl(url);
+  if (!safe.ok) throw new Error(safe.reason);
   const res = await fetchWithRetry(fetchImpl ?? fetch, url, {
     method: "GET",
     headers: { accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1" },
   });
+  if (res.url) {
+    const redirected = checkSafeWebUrl(res.url);
+    if (!redirected.ok) throw new Error(`redirect ${redirected.reason}`);
+  }
   const raw = await res.text();
   const html = raw.slice(0, MAX_HTML);
   return { html, title: extractTitle(html), text: htmlToText(html).slice(0, SNAPSHOT_CHARS) };
@@ -186,18 +199,90 @@ function screenshotWithChrome(
 
 export async function toolBrowser(
   workspaceRoot: string,
-  args: { action?: string; url?: string; path?: string; target?: string; text?: string },
+  args: {
+    action?: string;
+    url?: string;
+    path?: string;
+    target?: string;
+    query?: string;
+    text?: string;
+    selector?: string;
+    direction?: string;
+    waitMs?: number;
+    pressEnter?: boolean;
+    doubleClick?: boolean;
+  },
   opts?: { fetchImpl?: FetchLike; chromeBin?: string | null },
 ): Promise<ToolResult> {
-  const action = (args.action ?? "snapshot") as BrowserAction;
-  if (!["navigate", "snapshot", "screenshot", "click", "type"].includes(action)) {
-    return { ok: false, title: "Browser", text: "action must be navigate | snapshot | screenshot | click | type" };
+  const action = (args.action ?? "read") as BrowserAction;
+  if (
+    ![
+      "read",
+      "find",
+      "downloads",
+      "download",
+      "tabs",
+      "new_tab",
+      "switch_tab",
+      "close_tab",
+      "navigate",
+      "snapshot",
+      "screenshot",
+      "click",
+      "type",
+      "scroll",
+      "wait",
+    ].includes(action)
+  ) {
+    return {
+      ok: false,
+      title: "Browser",
+      text: "action must be read | find | downloads | download | tabs | new_tab | switch_tab | close_tab | navigate | snapshot | click | type | scroll | wait | screenshot",
+    };
+  }
+
+  // When running inside Wanwu-Code Desktop, execute directly against the live Electron browser panel
+  // (full JS rendering, corporate intranet SSO/cookies, real DOM tables & fuzzy interactive matching).
+  if (!opts?.fetchImpl && isHostBrowserEnabled()) {
+    const res = await callHostBrowser({
+      action,
+      url: args.url,
+      target: args.target,
+      query: args.query,
+      text: args.text,
+      selector: args.selector,
+      direction: args.direction,
+      waitMs: args.waitMs,
+      pressEnter: args.pressEnter,
+      doubleClick: args.doubleClick,
+      path: args.path,
+    });
+    return { ok: res.ok, title: "Browser", text: res.text };
+  }
+
+  if (
+    action === "scroll" ||
+    action === "wait" ||
+    action === "find" ||
+    action === "downloads" ||
+    action === "download" ||
+    action === "tabs" ||
+    action === "new_tab" ||
+    action === "switch_tab" ||
+    action === "close_tab"
+  ) {
+    return {
+      ok: false,
+      title: "Browser",
+      text: `${action} requires the desktop built-in browser panel`,
+    };
   }
 
   if (action === "navigate") {
     const url = String(args.url ?? "");
-    if (!isHttpUrl(url)) {
-      return { ok: false, title: "Browser", text: "navigate requires an http(s) url" };
+    const safe = checkSafeWebUrl(url);
+    if (!safe.ok) {
+      return { ok: false, title: "Browser", text: safe.reason };
     }
     try {
       const page = await fetchPage(url, opts?.fetchImpl);
@@ -261,7 +346,7 @@ export async function toolBrowser(
     };
   }
 
-  if (action === "snapshot") {
+  if (action === "snapshot" || action === "read") {
     const extra = pageExtras(current);
     return { ok: true, title: "Browser", text: htmlToSnapshot(current.html, current.url) + (extra ? `\n\n${extra}` : "") };
   }

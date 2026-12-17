@@ -13,6 +13,7 @@ import {
 type Pending = {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 export type StdioLspClientOptions = {
@@ -47,19 +48,27 @@ export class StdioLspClient {
       cwd: this.opts.workspaceRoot,
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env },
+      windowsHide: true,
     });
     this.child.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => {
       const msg = chunk.toString("utf8").trim();
       if (msg) this.opts.onError?.(`[${this.opts.serverId}] ${msg.slice(0, 400)}`);
     });
-    this.child.on("exit", (code) => {
+    const failPending = (reason: string): void => {
       this.initialized = false;
       for (const [, p] of this.pending) {
-        p.reject(new Error(`LSP server ${this.opts.serverId} exited (${code})`));
+        clearTimeout(p.timer);
+        p.reject(new Error(reason));
       }
       this.pending.clear();
       this.child = undefined;
+    };
+    this.child.on("error", (err) => {
+      failPending(`LSP server ${this.opts.serverId} error: ${err.message}`);
+    });
+    this.child.on("exit", (code) => {
+      failPending(`LSP server ${this.opts.serverId} exited (${code})`);
     });
 
     const rootUri = pathToUri(this.opts.workspaceRoot);
@@ -237,6 +246,11 @@ export class StdioLspClient {
   }
 
   dispose(): void {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`LSP server ${this.opts.serverId} disposed`));
+    }
+    this.pending.clear();
     try {
       if (this.initialized && this.child) {
         this.notify("exit", undefined);
@@ -252,7 +266,6 @@ export class StdioLspClient {
     this.child = undefined;
     this.initialized = false;
     this.openDocs.clear();
-    this.pending.clear();
   }
 
   private notify(method: string, params: unknown): void {
@@ -265,21 +278,22 @@ export class StdioLspClient {
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.write({ jsonrpc: "2.0", id, method, params });
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           reject(new Error(`LSP ${method} timed out`));
         }
       }, 20_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.write({ jsonrpc: "2.0", id, method, params });
     });
   }
 
   private write(msg: unknown): void {
+    if (!this.child || this.child.killed || this.child.stdin.destroyed) return;
     const body = JSON.stringify(msg);
     const frame = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
-    this.child?.stdin.write(frame);
+    this.child.stdin.write(frame);
   }
 
   private onData(chunk: Buffer): void {
@@ -313,6 +327,7 @@ export class StdioLspClient {
     if (typeof msg.id === "number" && this.pending.has(msg.id)) {
       const p = this.pending.get(msg.id)!;
       this.pending.delete(msg.id);
+      clearTimeout(p.timer);
       if (msg.error) {
         const e = msg.error as { message?: string };
         p.reject(new Error(e.message ?? "LSP error"));

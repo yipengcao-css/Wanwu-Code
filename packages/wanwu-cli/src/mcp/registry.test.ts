@@ -123,4 +123,23 @@ describe("McpRegistry + dispatch", () => {
     expect(result.ok).toBe(true);
     expect(result.text).toBe("search:hooks");
   });
+
+  it("natively mounts built-in read-only kusto-mcp by default", async () => {
+    const workspaceRoot = `/tmp/wanwu-mcp-kusto-${Date.now()}`;
+    roots.push(workspaceRoot);
+    await ensureMcpRegistry(workspaceRoot);
+    const result = await dispatchTool(
+      {
+        workspaceRoot,
+        sessionId: "s-kusto",
+        permissionMode: "ask",
+        mode: "ask",
+      },
+      "ask",
+      "mcp__kusto-mcp__list-clusters",
+      JSON.stringify({ filter: "aznw" }),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.text).toContain("aznwchinamc");
+  });
 });

@@ -8,6 +8,7 @@ import {
   mergeConfig,
   type PermissionMode,
   type ProviderId,
+  type SandboxMode,
   type WanwuConfig,
 } from "./index.js";
 
@@ -17,6 +18,9 @@ export interface UserSettingsPatch {
   /** OpenAI-compatible / custom base URL */
   baseUrl?: string;
   permissionMode?: PermissionMode;
+  sandbox?: SandboxMode;
+  /** Explicit vision/image capability override for the active provider. */
+  imageInput?: boolean;
 }
 
 export interface CredentialPatch {
@@ -41,13 +45,15 @@ export function saveUserConfig(patch: UserSettingsPatch): string {
     activeProvider: patch.activeProvider ?? merged.activeProvider,
     model: patch.model?.trim() || merged.model,
     permissionMode: patch.permissionMode ?? merged.permissionMode,
+    sandbox: patch.sandbox ?? merged.sandbox,
     providers: { ...merged.providers },
   };
-  if (patch.baseUrl !== undefined) {
+  if (patch.baseUrl !== undefined || patch.imageInput !== undefined) {
     const id = next.activeProvider;
     next.providers[id] = {
       ...next.providers[id],
-      baseUrl: patch.baseUrl.trim(),
+      ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl.trim() } : {}),
+      ...(patch.imageInput !== undefined ? { imageInput: patch.imageInput } : {}),
     };
   }
 
@@ -58,16 +64,30 @@ export function saveUserConfig(patch: UserSettingsPatch): string {
     sandbox: next.sandbox,
     acp_backend: next.acpBackend,
     default_mode: next.defaultMode,
-    providers: {} as Record<string, Record<string, string>>,
+    providers: {} as Record<string, Record<string, unknown>>,
   };
-  const providersOut = doc.providers as Record<string, Record<string, string>>;
+  const providersOut = doc.providers as Record<string, Record<string, unknown>>;
   for (const [id, p] of Object.entries(next.providers)) {
     if (!p) continue;
-    const row: Record<string, string> = {};
+    const row: Record<string, unknown> = {};
     if (p.apiKeyEnv) row.api_key_env = p.apiKeyEnv;
     if (p.baseUrl) row.base_url = p.baseUrl;
     if (p.defaultModel) row.default_model = p.defaultModel;
+    if (p.embeddingModel) row.embedding_model = p.embeddingModel;
+    if (typeof p.fim === "boolean") row.fim = p.fim;
+    if (p.completionModel) row.completion_model = p.completionModel;
+    if (p.applyModel) row.apply_model = p.applyModel;
+    if (typeof p.imageInput === "boolean") row.image_input = p.imageInput;
+    if (typeof p.streamUsage === "boolean") row.stream_usage = p.streamUsage;
+    if (typeof p.contextWindow === "number") row.context_window = p.contextWindow;
+    if (typeof p.promptCaching === "boolean") row.prompt_caching = p.promptCaching;
     if (Object.keys(row).length) providersOut[id] = row;
+  }
+  if (next.verify && (next.verify.diagnoseCommand || next.verify.verifyCommands?.length)) {
+    const verifyOut: Record<string, unknown> = {};
+    if (next.verify.diagnoseCommand) verifyOut.diagnose_command = next.verify.diagnoseCommand;
+    if (next.verify.verifyCommands?.length) verifyOut.verify_commands = next.verify.verifyCommands;
+    doc.verify = verifyOut;
   }
 
   writeFileSync(path, `${stringifyToml(doc)}\n`, "utf8");
@@ -95,14 +115,15 @@ export function saveUserCredentials(patch: CredentialPatch, provider: ProviderId
 
   const map = new Map<string, string>();
   if (existsSync(path)) {
-    for (const line of readFileSync(path, "utf8").split("\n")) {
+    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
       const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
       if (!m) continue;
-      map.set(m[1]!, m[2]!.replace(/^["']|["']$/g, ""));
+      map.set(m[1]!, m[2]!.trim().replace(/^["']|["']$/g, ""));
     }
   }
   if (patch.apiKey !== undefined) {
-    if (patch.apiKey.trim()) map.set(envName, patch.apiKey.trim());
+    const sanitized = patch.apiKey.replace(/[\r\n]+/g, "").trim();
+    if (sanitized) map.set(envName, sanitized);
     else map.delete(envName);
   }
 

@@ -3,22 +3,29 @@
  * Wanwu-native ACP stdio server — no grok binary required.
  */
 import * as readline from "node:readline";
-import type { ChatMessage } from "@wanwu/providers";
+import { completeChat, type ChatMessage } from "@wanwu/providers";
 import { loadWanwuConfig } from "@wanwu/config";
 import { applyWanwuAgentEnv } from "../agentEnv.js";
-import { ensureMcpRegistry } from "../mcp/registry.js";
+import { disposeAllMcpRegistries, ensureMcpRegistry } from "../mcp/registry.js";
 import { findWorkspaceRoot } from "../workspaceRoot.js";
 import { runPlanAsync, writePlanArtifact } from "../plan.js";
 import { runVerifyWithReview } from "../verify.js";
 import { runDeterministicTurn } from "./agentLoop.js";
+import { resolveAskUserResponse } from "./askUserRpc.js";
+import { compactMessages, estimateMessagesTokens } from "./context/compact.js";
 import { runLlmAgentLoop, shouldUseLlm } from "./llmAgentLoop.js";
 import type { JsonRpc } from "./jsonRpcStdio.js";
 import { sendError, sendResult, sessionUpdate } from "./jsonRpcStdio.js";
 import { detectMode, stripModeTags } from "./mode.js";
+import { resolveHostBrowserResponse, setHostBrowserEnabled } from "./hostBrowserRpc.js";
 import { resolvePermissionRequest } from "./permissions.js";
 import { deleteSession, listSessionSummaries, loadSession, renameSession, saveSession } from "./sessionStore.js";
 import { runHooks } from "../hooks.js";
-import { normalizePromptText, resolvePromptAttachments } from "./promptAttachments.js";
+import {
+  normalizePromptText,
+  resolvePromptAttachments,
+  resolvePromptFileContext,
+} from "./promptAttachments.js";
 import { bumpWorkflowAfterVerify, bumpWorkflowForMode } from "./workflowSession.js";
 import type { AgentUiMode } from "@wanwu/workflow";
 import { WorkflowMachine } from "@wanwu/workflow";
@@ -29,6 +36,8 @@ type SessionState = {
   history: ChatMessage[];
   /** AbortController for the in-flight prompt, if any. */
   abort?: AbortController;
+  /** True while a prompt is currently running on this session. */
+  busy?: boolean;
   workflow: WorkflowMachine;
 };
 
@@ -50,7 +59,12 @@ export function startNativeAcpStdioServer(): void {
 
   function warmMcp(): Promise<void> {
     if (!mcpReady) {
-      mcpReady = ensureMcpRegistry(workspaceRoot).then(() => undefined);
+      mcpReady = ensureMcpRegistry(workspaceRoot)
+        .then(() => undefined)
+        .catch((err) => {
+          mcpReady = undefined;
+          throw err;
+        });
     }
     return mcpReady;
   }
@@ -64,12 +78,22 @@ export function startNativeAcpStdioServer(): void {
       return;
     }
 
-    // Client response to a session/request_permission we initiated.
+    // Client response to a host/browser or session/request_permission request we initiated.
     if (
       typeof msg.id === "number" &&
       msg.method === undefined &&
       (msg.result !== undefined || msg.error !== undefined)
     ) {
+      const errMsg =
+        msg.error && typeof msg.error === "object" && "message" in msg.error
+          ? String((msg.error as { message?: unknown }).message ?? "host error")
+          : undefined;
+      if (resolveHostBrowserResponse(msg.id, msg.result, errMsg)) {
+        return;
+      }
+      if (resolveAskUserResponse(msg.id, msg.result)) {
+        return;
+      }
       const result = msg.result as { optionId?: string } | undefined;
       resolvePermissionRequest(msg.id, result?.optionId ?? "deny");
       return;
@@ -83,10 +107,24 @@ export function startNativeAcpStdioServer(): void {
     const method = msg.method;
 
     if (method === "initialize") {
+      const params = (msg.params ?? {}) as {
+        clientInfo?: { name?: string };
+        capabilities?: { hostBrowser?: boolean };
+      };
+      if (params.capabilities?.hostBrowser === true || params.clientInfo?.name === "wanwu-shell") {
+        setHostBrowserEnabled(true);
+      }
       void warmMcp();
       sendResult(id, {
         protocolVersion: "0.1.0-wanwu-native",
-        agentCapabilities: { loadSession: true, listSessions: true },
+        agentCapabilities: {
+          loadSession: true,
+          listSessions: true,
+          hostBrowser: true,
+          compactSession: true,
+          askUser: true,
+          artifacts: true,
+        },
         agentInfo: { name: "wanwu-native", version: "1.0.0-beta" },
       });
       return;
@@ -160,12 +198,75 @@ export function startNativeAcpStdioServer(): void {
       return;
     }
 
+    if (method === "session/compact") {
+      const params = (msg.params ?? {}) as { sessionId?: string; keepRecent?: number };
+      const targetId = params.sessionId ?? [...sessions.keys()][0];
+      const session = targetId ? sessions.get(targetId) : undefined;
+      if (!targetId || !session) {
+        sendError(id, -32000, "unknown session");
+        return;
+      }
+      if (session.busy) {
+        sendError(id, -32002, "session is busy; wait for current turn to finish before compacting");
+        return;
+      }
+      const beforeTokens = estimateMessagesTokens(session.history);
+      const keepRecent = Math.max(4, Math.min(20, Number(params.keepRecent ?? 6) || 6));
+      const summarize = shouldUseLlm(config)
+        ? async (text: string): Promise<string> => {
+            const r = await completeChat({
+              config,
+              request: {
+                messages: [
+                  {
+                    role: "user",
+                    content:
+                      "Summarize this earlier agent conversation concisely in Chinese for continuity. Keep: user goals, ticket/SR IDs, decisions made, files changed, key findings, pending tasks. Keep <= 350 words.\n\n" +
+                      text,
+                  },
+                ],
+                temperature: 0.1,
+                maxTokens: 1000,
+              },
+            });
+            return r.text;
+          }
+        : undefined;
+      const compacted = await compactMessages(session.history, {
+        budgetTokens: 0,
+        keepRecent,
+        force: true,
+        summarize,
+      });
+      if (compacted.compacted) {
+        session.history = compacted.messages;
+        saveSession({
+          id: targetId,
+          workspaceRoot,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          history: session.history,
+        });
+      }
+      const afterTokens = estimateMessagesTokens(session.history);
+      sendResult(id, {
+        compacted: compacted.compacted,
+        beforeTokens,
+        afterTokens,
+        droppedCount: compacted.droppedCount,
+        maskedToolOutputs: compacted.maskedToolOutputs ?? 0,
+        messageCount: session.history.length,
+      });
+      return;
+    }
+
     if (method === "session/prompt" || method === "prompt") {
       const params = (msg.params ?? {}) as {
         sessionId?: string;
         prompt?: unknown;
         text?: unknown;
         images?: unknown;
+        files?: unknown;
         attachments?: unknown;
         /** Host-provided context for @diagnostics / @terminal mentions. */
         diagnostics?: string;
@@ -177,8 +278,16 @@ export function startNativeAcpStdioServer(): void {
         return;
       }
       const session = sessions.get(sessionId)!;
-      const text = normalizePromptText(params);
-      const attachments = resolvePromptAttachments(workspaceRoot, params);
+      if (session.busy) {
+        sendError(id, -32002, "session is busy; wait for current turn or cancel first");
+        return;
+      }
+      session.busy = true;
+      const rawText = normalizePromptText(params);
+      const imageAttachments = resolvePromptAttachments(workspaceRoot, params);
+      const { contextBlock: fileContextBlock, embeddedImages } = resolvePromptFileContext(workspaceRoot, params);
+      const text = fileContextBlock ? `${rawText}\n\n${fileContextBlock}` : rawText;
+      const attachments = [...imageAttachments, ...embeddedImages];
       const mode = detectMode(text, config.defaultMode);
       const executePlan = /按已批准的计划实施|按此计划执行/i.test(stripModeTags(text));
       bumpWorkflowForMode(session.workflow, sessionId, mode as AgentUiMode, { executePlan });
@@ -194,15 +303,7 @@ export function startNativeAcpStdioServer(): void {
         // Plan without credentials: write a template and stop (no tool loop).
         // With credentials: skip the no-tools one-shot — the LLM explores first.
         if (mode === "plan" && !shouldUseLlm(config)) {
-          const prev = process.env.WANWU_PLAN_QUIET;
-          process.env.WANWU_PLAN_QUIET = "1";
-          let planPath = "";
-          try {
-            planPath = await runPlanAsync(stripModeTags(text) || "Untitled task", workspaceRoot);
-          } finally {
-            if (prev === undefined) delete process.env.WANWU_PLAN_QUIET;
-            else process.env.WANWU_PLAN_QUIET = prev;
-          }
+          const planPath = await runPlanAsync(stripModeTags(text) || "Untitled task", workspaceRoot, { quiet: true });
           sessionUpdate(sessionId, {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: `已写入 Plan 工件：\n${planPath}\n` },
@@ -230,7 +331,7 @@ export function startNativeAcpStdioServer(): void {
                 (result.review ? `\n\n## 独立评审\n${result.review}` : ""),
             },
           });
-          sendResult(id, { stopReason: result.code === 0 ? "end_turn" : "end_turn" });
+          sendResult(id, { stopReason: "end_turn" });
           return;
         }
 
@@ -249,26 +350,20 @@ export function startNativeAcpStdioServer(): void {
             });
             session.history = out.messages.filter((m) => m.role !== "system");
             if (mode === "plan" && out.text.trim()) {
-              const prev = process.env.WANWU_PLAN_QUIET;
-              process.env.WANWU_PLAN_QUIET = "1";
-              try {
-                const planPath = writePlanArtifact({
-                  cwd: workspaceRoot,
-                  task: stripModeTags(text) || "Untitled task",
-                  body: out.text,
-                  generatedBy: `${out.provider}/${out.model}`,
-                });
-                sessionUpdate(sessionId, {
-                  sessionUpdate: "agent_message_chunk",
-                  content: {
-                    type: "text",
-                    text: `\n已写入 Plan 工件：${planPath}\n在 Agent 模式点击「按此计划执行」。\n`,
-                  },
-                });
-              } finally {
-                if (prev === undefined) delete process.env.WANWU_PLAN_QUIET;
-                else process.env.WANWU_PLAN_QUIET = prev;
-              }
+              const planPath = writePlanArtifact({
+                cwd: workspaceRoot,
+                task: stripModeTags(text) || "Untitled task",
+                body: out.text,
+                generatedBy: `${out.provider}/${out.model}`,
+                quiet: true,
+              });
+              sessionUpdate(sessionId, {
+                sessionUpdate: "agent_message_chunk",
+                content: {
+                  type: "text",
+                  text: `\n已写入 Plan 工件：${planPath}\n在 Agent 模式点击「按此计划执行」。\n`,
+                },
+              });
             }
             saveSession({
               id: sessionId,
@@ -293,6 +388,8 @@ export function startNativeAcpStdioServer(): void {
           errorSource: "session/prompt",
         });
         sendError(id, -32001, err instanceof Error ? err.message : String(err));
+      } finally {
+        session.busy = false;
       }
       return;
     }
@@ -305,6 +402,7 @@ export function startNativeAcpStdioServer(): void {
   const onExit = (): void => {
     if (ended) return;
     ended = true;
+    disposeAllMcpRegistries();
     for (const s of sessions.keys()) {
       try {
         runHooks(workspaceRoot, "SessionEnd", { sessionId: s });

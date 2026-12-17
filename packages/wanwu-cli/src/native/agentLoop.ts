@@ -23,6 +23,8 @@ export interface AgentContext {
   toolGuard?: (toolName: string, argsJson: string) => string | undefined;
   /** Passed through so the apply model uses the same fetch as the agent loop. */
   fetchImpl?: FetchLike;
+  /** Optional abort signal propagated from ACP session/cancel to async tools. */
+  signal?: AbortSignal;
 }
 
 function memoryPreamble(workspaceRoot: string): string {

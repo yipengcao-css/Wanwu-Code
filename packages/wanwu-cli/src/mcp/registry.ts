@@ -5,6 +5,7 @@ import {
   loadMcpServers,
   qualifyMcpTool,
 } from "./loadConfig.js";
+import { NativeKustoMcpClient } from "./nativeKusto.js";
 import type { McpClient, McpListedTool, McpResource, McpServerConfig } from "./types.js";
 
 export function createMcpClient(cfg: McpServerConfig): McpClient {
@@ -37,28 +38,39 @@ export class McpRegistry {
     const servers =
       this.opts.servers ?? loadMcpServers(this.opts.workspaceRoot).servers;
 
-    for (const cfg of servers) {
-      const client = createMcpClient(cfg);
+    const clientsToStart: McpClient[] = servers.map((cfg) => createMcpClient(cfg));
+
+    // Native built-in Kusto MCP: enabled by default unless explicitly disabled (WANWU_NATIVE_KUSTO=0)
+    // or overridden by a user/workspace `kusto-mcp` entry in mcp.toml/mcp.json.
+    const includeNativeKusto =
+      this.opts.servers === undefined &&
+      process.env.WANWU_NATIVE_KUSTO !== "0" &&
+      !servers.some((s) => s.name === "kusto-mcp");
+    if (includeNativeKusto) {
+      clientsToStart.push(new NativeKustoMcpClient());
+    }
+
+    for (const client of clientsToStart) {
       try {
         await client.start();
         const listed = await client.listTools();
-        this.clients.set(cfg.name, client);
+        this.clients.set(client.name, client);
         for (const t of listed) {
-          const qualifiedName = qualifyMcpTool(cfg.name, t.name);
+          const qualifiedName = qualifyMcpTool(client.name, t.name);
           this.tools.set(qualifiedName, {
             ...t,
-            server: cfg.name,
+            server: client.name,
             qualifiedName,
           });
         }
         const listedRes = await client.listResources();
         for (const r of listedRes) {
           if (!r.uri) continue;
-          this.resources.set(r.uri, { ...r, server: cfg.name });
+          this.resources.set(r.uri, { ...r, server: client.name });
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[wanwu mcp] failed to start server "${cfg.name}": ${msg}`);
+        console.error(`[wanwu mcp] failed to start server "${client.name}": ${msg}`);
         client.dispose();
       }
     }
@@ -136,6 +148,7 @@ export class McpRegistry {
 
 /** Process-wide registry keyed by workspace (ACP long-lived process). */
 const registries = new Map<string, McpRegistry>();
+const startingRegistries = new Map<string, Promise<McpRegistry>>();
 
 export async function ensureMcpRegistry(
   workspaceRoot: string,
@@ -143,10 +156,23 @@ export async function ensureMcpRegistry(
 ): Promise<McpRegistry> {
   const existing = registries.get(workspaceRoot);
   if (existing) return existing;
-  const reg = new McpRegistry({ workspaceRoot, servers: opts?.servers });
-  await reg.start();
-  registries.set(workspaceRoot, reg);
-  return reg;
+  const inflight = startingRegistries.get(workspaceRoot);
+  if (inflight) return inflight;
+  const startPromise = (async () => {
+    const reg = new McpRegistry({ workspaceRoot, servers: opts?.servers });
+    try {
+      await reg.start();
+      registries.set(workspaceRoot, reg);
+      return reg;
+    } catch (err) {
+      reg.dispose();
+      throw err;
+    } finally {
+      startingRegistries.delete(workspaceRoot);
+    }
+  })();
+  startingRegistries.set(workspaceRoot, startPromise);
+  return startPromise;
 }
 
 export function peekMcpRegistry(workspaceRoot: string): McpRegistry | undefined {
@@ -158,4 +184,15 @@ export function disposeMcpRegistry(workspaceRoot: string): void {
   if (!reg) return;
   reg.dispose();
   registries.delete(workspaceRoot);
+}
+
+export function disposeAllMcpRegistries(): void {
+  for (const reg of registries.values()) {
+    try {
+      reg.dispose();
+    } catch {
+      /* ignore */
+    }
+  }
+  registries.clear();
 }

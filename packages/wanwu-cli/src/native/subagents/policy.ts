@@ -1,7 +1,5 @@
+import { isReadOnlyBash } from "../../permission.js";
 import type { SubagentKind, SubagentToolPolicy } from "./types.js";
-
-const READONLY_BASH =
-  /^(\s)*(ls|pwd|cat|head|tail|rg|grep|find|echo|node -v|pnpm -v|git status|git diff|git log)\b/i;
 
 export function policyFor(kind: SubagentKind): SubagentToolPolicy {
   switch (kind) {
@@ -46,5 +44,5 @@ export function isToolAllowed(kind: SubagentKind, toolName: string): boolean {
 
 export function isBashAllowedForKind(kind: SubagentKind, command: string): boolean {
   if (kind === "coder") return true;
-  return READONLY_BASH.test(command);
+  return isReadOnlyBash(command);
 }

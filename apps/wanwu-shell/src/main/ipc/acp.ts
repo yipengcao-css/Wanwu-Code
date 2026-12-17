@@ -5,12 +5,26 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AcpClient,
+  type AcpArtifact,
+  type AcpAskUserRequest,
+  type AcpBrowserRequest,
   type AcpEditProposal,
   type AcpPermissionRequest,
+  type AcpStepItem,
 } from "@wanwu/acp-client";
 import { resolveShellAcpLaunch } from "../acpLaunch.js";
-import { isUnknownSessionError, planSessionBind, shouldResetAcpSession } from "../acpSession.js";
+import {
+  isUnknownSessionError,
+  planSessionBind,
+  shouldCreateFreshSession,
+  shouldResetAcpSession,
+} from "../acpSession.js";
+import { executeHostBrowserAction } from "./browser.js";
+import { noteQueriedTicketNumber } from "./fs.js";
+import { kustoConfigEnv } from "./kusto.js";
+import { mailProfileEnv } from "./mail.js";
 import { acpCredentialEnv } from "./settings.js";
+import { extractTicketNumber, extractUnambiguousTicketNumber } from "../desktopWorkspace.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -29,9 +43,38 @@ let clientCwd: string | undefined;
 /** In-flight boot so two ensure() calls share one child. */
 let booting: Promise<void> | undefined;
 let bootGeneration = 0;
+let turnAssistantBuffer = "";
+let capturingTurnText = false;
+
+function inspectToolForTicket(tool: { title?: string; detail?: string; status?: string }): void {
+  const detail = tool.detail ?? "";
+  if (!detail) return;
+  if (tool.title === "DraftEmail") {
+    const start = detail.indexOf("[[WANWU_MAIL_DRAFT]]");
+    const end = detail.indexOf("[[/WANWU_MAIL_DRAFT]]");
+    if (start >= 0 && end > start) {
+      try {
+        const parsed = JSON.parse(detail.slice(start + "[[WANWU_MAIL_DRAFT]]".length, end)) as {
+          subject?: string;
+        };
+        const sr = extractTicketNumber(parsed.subject);
+        if (sr) {
+          noteQueriedTicketNumber(sr, 2);
+          return;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const fallback = extractTicketNumber(detail);
+    if (fallback) noteQueriedTicketNumber(fallback, 2);
+  }
+}
 
 function broadcast(win: BrowserWindow | null, channel: string, payload: unknown): void {
-  win?.webContents.send(channel, payload);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send(channel, payload);
+  }
 }
 
 function startNativeAcp(cwd: string): AcpClient {
@@ -47,6 +90,8 @@ function startNativeAcp(cwd: string): AcpClient {
     env: {
       ...process.env,
       ...acpCredentialEnv(),
+      ...mailProfileEnv(),
+      ...kustoConfigEnv(),
       ...plan.env,
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -55,6 +100,7 @@ function startNativeAcp(cwd: string): AcpClient {
     clientName: "wanwu-shell",
     clientVersion: "1.0.0-beta",
     protocolVersion: "0.1.0-wanwu",
+    hostBrowser: true,
   });
 }
 
@@ -76,16 +122,41 @@ async function bootClient(root: string, getWin: () => BrowserWindow | null): Pro
       const next = startNativeAcp(root);
       client = next;
       clientCwd = root;
-      next.on("message", (text: string) => broadcast(getWin(), "acp:message", text));
+      next.on("message", (text: string) => {
+        if (capturingTurnText && turnAssistantBuffer.length < 16_000) {
+          turnAssistantBuffer += text;
+        }
+        broadcast(getWin(), "acp:message", text);
+      });
       next.on("thought", (text: string) => broadcast(getWin(), "acp:thought", text));
-      next.on("tool", (tool) => broadcast(getWin(), "acp:tool", tool));
+      next.on("tool", (tool) => {
+        inspectToolForTicket(tool);
+        broadcast(getWin(), "acp:tool", tool);
+      });
       next.on("error", (err: Error) => broadcast(getWin(), "acp:error", err.message));
       // Always re-read the window: a captured `win` is null if ensure() raced createWindow.
       next.on("permission", (req: AcpPermissionRequest) =>
         broadcast(getWin(), "acp:permission", req),
       );
+      next.on("browser", (req: AcpBrowserRequest) => {
+        void executeHostBrowserAction(req.params, getWin)
+          .then((res) => next.respond(req.id, res))
+          .catch((err: unknown) =>
+            next.respond(req.id, {
+              ok: false,
+              text: err instanceof Error ? err.message : String(err),
+            }),
+          );
+      });
       next.on("edit", (edit: AcpEditProposal) => broadcast(getWin(), "acp:edit", edit));
       next.on("workflow", (state: string) => broadcast(getWin(), "acp:workflow", state));
+      next.on("steps", (steps: AcpStepItem[]) => broadcast(getWin(), "acp:steps", steps));
+      next.on("focus", (focus: string) => broadcast(getWin(), "acp:focus", focus));
+      next.on("artifact", (artifact: AcpArtifact) => broadcast(getWin(), "acp:artifact", artifact));
+      next.on("askUser", (req: AcpAskUserRequest) => broadcast(getWin(), "acp:askUser", req));
+      next.once("exit", () => {
+        if (client === next) disposeAcp();
+      });
       try {
         await next.initialize();
       } catch (err) {
@@ -143,7 +214,7 @@ async function bindSessionUnlocked(
       if (!fallbackNew) throw err;
     }
   }
-  if (!sessionId || plan === "load") {
+  if (shouldCreateFreshSession(plan, sessionId)) {
     const created = await client.newSession(root);
     return rememberSession(created, getWin, root);
   }
@@ -161,7 +232,11 @@ async function ensureClient(
   return bindSession(root, getWin, resumeId, opts?.fallbackNew !== false);
 }
 
-export function registerAcpIpc(getRoot: () => string | null, getWin: () => BrowserWindow | null): void {
+export function registerAcpIpc(
+  getRoot: () => string | null,
+  getWin: () => BrowserWindow | null,
+  onPromptComplete?: () => Promise<{ from: string; to: string; ticketNumber: string } | null>,
+): void {
   ipcMain.handle("acp:ensure", async (_e, resumeId?: string) => {
     const root = getRoot();
     if (!root) throw new Error("no workspace open");
@@ -174,27 +249,57 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
     async (
       _e,
       text: string,
-      context?: { diagnostics?: string; terminal?: string; images?: string[] },
+      context?: { diagnostics?: string; terminal?: string; images?: string[]; files?: string[] },
+      targetSessionId?: string,
     ) => {
       const root = getRoot();
       if (!root) throw new Error("no workspace open");
-      if (!client || !sessionId) throw new Error("ACP not ready");
+      const boundId = await ensureClient(root, getWin, targetSessionId?.trim() || sessionId, {
+        fallbackNew: true,
+      });
+      if (!client || !boundId) throw new Error("ACP not ready");
+      let activeId = boundId;
+      sessionId = activeId;
       const send = async (): Promise<unknown> => {
-        if (!client || !sessionId) throw new Error("ACP not ready");
-        if (!liveSessions.has(sessionId)) {
-          await bindSession(root, getWin, sessionId, false);
+        if (!client || !activeId) throw new Error("ACP not ready");
+        if (!liveSessions.has(activeId)) {
+          const rebound = await bindSession(root, getWin, activeId, true);
+          if (!rebound) throw new Error("ACP not ready");
+          activeId = rebound;
+          sessionId = activeId;
         }
-        return client.prompt(sessionId, text, context);
+        const out = await client.prompt(activeId, text, context);
+        if (out && typeof out === "object") {
+          return { ...(out as Record<string, unknown>), sessionId: activeId };
+        }
+        return out;
       };
-      try {
-        return await send();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!isUnknownSessionError(message) || !sessionId) throw err;
-        liveSessions.delete(sessionId);
-        await bindSession(root, getWin, sessionId, false);
-        return send();
-      }
+      const runPromptWithRecovery = async (): Promise<unknown> => {
+        turnAssistantBuffer = "";
+        capturingTurnText = true;
+        try {
+          try {
+            return await send();
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (!isUnknownSessionError(message) || !activeId) throw err;
+            liveSessions.delete(activeId);
+            const recovered = await bindSession(root, getWin, activeId, true);
+            if (!recovered) throw err;
+            activeId = recovered;
+            sessionId = activeId;
+            return await send();
+          }
+        } finally {
+          capturingTurnText = false;
+        }
+      };
+
+      const result = await runPromptWithRecovery();
+      const assistantTicket = extractUnambiguousTicketNumber(turnAssistantBuffer);
+      if (assistantTicket) noteQueriedTicketNumber(assistantTicket, 0);
+      await onPromptComplete?.().catch(() => null);
+      return result;
     },
   );
 
@@ -202,7 +307,7 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
   ipcMain.handle("acp:newChat", async () => {
     const root = getRoot();
     if (!root) throw new Error("no workspace open");
-    await ensureClient(root, getWin);
+    await bootClient(root, getWin);
     if (!client) throw new Error("ACP not ready");
     const created = await client.newSession(root);
     rememberSession(created, getWin, root);
@@ -215,6 +320,23 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
     return true;
   });
 
+  ipcMain.handle("acp:compact", async (_e, targetSessionId?: string) => {
+    const root = getRoot();
+    if (!root) throw new Error("no workspace open");
+    const activeId = targetSessionId?.trim() || sessionId;
+    if (!client || !activeId) {
+      return {
+        compacted: false,
+        beforeTokens: 0,
+        afterTokens: 0,
+        droppedCount: 0,
+        maskedToolOutputs: 0,
+        messageCount: 0,
+      };
+    }
+    return client.compactSession(activeId);
+  });
+
   ipcMain.handle("acp:setSession", async (_e, nextId: string) => {
     const root = getRoot();
     if (!root) throw new Error("no workspace open");
@@ -225,7 +347,7 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
   ipcMain.handle("acp:listSessions", async () => {
     const root = getRoot();
     if (!root) throw new Error("no workspace open");
-    await ensureClient(root, getWin);
+    await bootClient(root, getWin);
     if (!client) throw new Error("ACP not ready");
     return client.listSessions();
   });
@@ -233,7 +355,7 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
   ipcMain.handle("acp:loadSession", async (_e, nextId: string) => {
     const root = getRoot();
     if (!root) throw new Error("no workspace open");
-    await ensureClient(root, getWin);
+    await bootClient(root, getWin);
     if (!client) throw new Error("ACP not ready");
     try {
       const loaded = await client.loadSession(String(nextId));
@@ -251,7 +373,7 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
   ipcMain.handle("acp:renameSession", async (_e, rawId: string, title: string) => {
     const root = getRoot();
     if (!root) throw new Error("no workspace open");
-    await ensureClient(root, getWin);
+    await bootClient(root, getWin);
     if (!client) throw new Error("ACP not ready");
     const ok = await client.renameSession(String(rawId), String(title));
     return { ok };
@@ -285,6 +407,20 @@ export function registerAcpIpc(getRoot: () => string | null, getWin: () => Brows
     client?.respond(Number(id), { optionId: String(optionId) });
   });
 
+  ipcMain.on(
+    "acp:respondAskUser",
+    (
+      _e,
+      id: number,
+      response: {
+        cancelled?: boolean;
+        answers?: Array<{ question: string; selected: string[]; customText?: string }>;
+      },
+    ) => {
+      client?.respond(Number(id), response ?? { cancelled: true, answers: [] });
+    },
+  );
+
   ipcMain.handle("acp:dispose", () => {
     disposeAcp();
     return true;
@@ -302,9 +438,9 @@ export function disposeAcp(): void {
   booting = undefined;
 }
 
-/** Call when the shell workspace root changes (breaks ACP singleton). */
-export function onWorkspaceRootChanged(prev: string | null, next: string): void {
-  if (shouldResetAcpSession(prev ?? clientCwd, next) || shouldResetAcpSession(clientCwd, next)) {
+/** Call when the shell workspace root changes or clears (breaks ACP singleton). */
+export function onWorkspaceRootChanged(prev: string | null, next: string | null): void {
+  if (!next || shouldResetAcpSession(prev ?? clientCwd, next) || shouldResetAcpSession(clientCwd, next)) {
     disposeAcp();
   }
 }

@@ -1,15 +1,15 @@
 import { ipcMain } from "electron";
 import {
-  gitBlameLine,
+  gitBlameLineAsync,
   gitBranch,
-  gitCommit,
+  gitCommitAsync,
   gitDiff,
   gitDiscard,
   gitDiscardAll,
   gitFileLog,
   gitFileSides,
-  gitPull,
-  gitPush,
+  gitPullAsync,
+  gitPushAsync,
   gitScmStatus,
   gitStage,
   gitStageAll,
@@ -40,7 +40,7 @@ export function registerGitIpc(getRoot: () => string | null): void {
   ipcMain.handle("git:blame", (_e, rel: string, line: number) => {
     const root = getRoot();
     if (!root) return { text: "" };
-    return gitBlameLine(root, String(rel), Number(line));
+    return gitBlameLineAsync(root, String(rel), Number(line));
   });
 
   ipcMain.handle("git:diff", (_e, rel: string) => {
@@ -58,7 +58,7 @@ export function registerGitIpc(getRoot: () => string | null): void {
   ipcMain.handle("git:commit", (_e, message: string) => {
     const root = getRoot();
     if (!root) return { ok: false, text: "未打开工作区" };
-    return gitCommit(root, String(message));
+    return gitCommitAsync(root, String(message));
   });
 
   ipcMain.handle("git:discard", (_e, rel: string) => {
@@ -88,13 +88,13 @@ export function registerGitIpc(getRoot: () => string | null): void {
   ipcMain.handle("git:push", () => {
     const root = getRoot();
     if (!root) return { ok: false, text: "未打开工作区" };
-    return gitPush(root);
+    return gitPushAsync(root);
   });
 
   ipcMain.handle("git:pull", () => {
     const root = getRoot();
     if (!root) return { ok: false, text: "未打开工作区" };
-    return gitPull(root);
+    return gitPullAsync(root);
   });
 
   ipcMain.handle("git:hunks", (_e, rel: string) => {

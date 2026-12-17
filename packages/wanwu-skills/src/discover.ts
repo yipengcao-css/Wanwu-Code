@@ -203,7 +203,8 @@ export function renderSkillCatalog(skills: SkillFile[]): string {
     if (!chunk.length) continue;
     lines.push(`### ${CATALOG_GROUP[source]}`);
     for (const s of chunk) {
-      lines.push(`- ${s.name} (\`${s.id}\`): ${s.description.slice(0, 200)}`);
+      const fileHint = s.path ? `, file: \`${s.path.replace(/\\/g, "/")}\`` : "";
+      lines.push(`- ${s.name} (\`${s.id}\`${fileHint}): ${s.description.slice(0, 200)}`);
     }
   }
   return lines.join("\n");

@@ -1,5 +1,6 @@
+import { flattenText } from "./content.js";
 import { mapHttpError, mapNetworkError } from "./errors.js";
-import { uniquifyToolCalls } from "./toolCalls.js";
+import { sanitizeToolArguments, uniquifyToolCalls } from "./toolCalls.js";
 import { fetchWithRetry } from "./http.js";
 import type {
   ChatMessage,
@@ -13,13 +14,30 @@ import type {
 
 function parseOpenAiUsage(raw: unknown): Usage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const u = raw as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  const u = raw as {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+    prompt_cache_hit_tokens?: number;
+  };
   if (typeof u.prompt_tokens !== "number" && typeof u.completion_tokens !== "number") {
     return undefined;
   }
   const inputTokens = u.prompt_tokens ?? 0;
   const outputTokens = u.completion_tokens ?? 0;
-  return { inputTokens, outputTokens, totalTokens: u.total_tokens ?? inputTokens + outputTokens };
+  const cacheReadTokens =
+    typeof u.prompt_tokens_details?.cached_tokens === "number"
+      ? u.prompt_tokens_details.cached_tokens
+      : typeof u.prompt_cache_hit_tokens === "number"
+        ? u.prompt_cache_hit_tokens
+        : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: u.total_tokens ?? inputTokens + outputTokens,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+  };
 }
 
 function emitReasoning(baseUrl: string): boolean {
@@ -33,7 +51,7 @@ function toApiMessages(messages: ChatMessage[], baseUrl: string): unknown[] {
       return {
         role: "tool",
         tool_call_id: m.toolCallId,
-        content: typeof m.content === "string" ? m.content : m.content,
+        content: flattenText(m.content),
       };
     }
     if (m.role === "assistant" && (m.toolCalls?.length || m.reasoning)) {
@@ -45,7 +63,7 @@ function toApiMessages(messages: ChatMessage[], baseUrl: string): unknown[] {
         payload.tool_calls = m.toolCalls.map((t) => ({
           id: t.id,
           type: "function",
-          function: { name: t.name, arguments: t.arguments },
+          function: { name: t.name, arguments: sanitizeToolArguments(t.arguments) },
         }));
       }
       if (passReasoning && m.reasoning) payload.reasoning_content = m.reasoning;
@@ -79,6 +97,7 @@ export async function completeOpenAiCompat(
   resolved: ResolvedProvider,
   request: ChatRequest,
   fetchImpl: FetchLike = fetch,
+  opts?: { signal?: AbortSignal },
 ): Promise<ChatResponse> {
   const model = request.model ?? resolved.model;
   const url = `${resolved.baseUrl.replace(/\/$/, "")}/chat/completions`;
@@ -110,11 +129,16 @@ export async function completeOpenAiCompat(
 
   let res: Response;
   try {
-    res = await fetchWithRetry(fetchImpl, url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
+    res = await fetchWithRetry(
+      fetchImpl,
+      url,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      },
+      { signal: opts?.signal },
+    );
   } catch (err) {
     throw mapNetworkError(resolved.id, err);
   }

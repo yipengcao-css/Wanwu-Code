@@ -1,13 +1,16 @@
+import { flattenText } from "./content.js";
 import { mapHttpError, mapNetworkError } from "./errors.js";
-import { fetchWithRetry } from "./http.js";
-import type {
-  ChatRequest,
-  ChatResponse,
-  FetchLike,
-  ResolvedProvider,
-  StreamChunk,
-  ToolCall,
-  Usage,
+import { fetchWithRetry, readStreamChunk } from "./http.js";
+import { uniquifyToolCalls } from "./toolCalls.js";
+import {
+  ProviderError,
+  type ChatRequest,
+  type ChatResponse,
+  type FetchLike,
+  type ResolvedProvider,
+  type StreamChunk,
+  type ToolCall,
+  type Usage,
 } from "./types.js";
 
 type AnthropicContentBlock =
@@ -108,10 +111,14 @@ function toAnthropicMessages(messages: ChatRequest["messages"]): Array<{
     if (prev && prev.role === msg.role) {
       const prevBlocks = Array.isArray(prev.content)
         ? prev.content
-        : [{ type: "text" as const, text: prev.content }];
+        : prev.content.trim()
+          ? [{ type: "text" as const, text: prev.content }]
+          : [];
       const msgBlocks = Array.isArray(msg.content)
         ? msg.content
-        : [{ type: "text" as const, text: msg.content }];
+        : msg.content.trim()
+          ? [{ type: "text" as const, text: msg.content }]
+          : [];
       prev.content = [...prevBlocks, ...msgBlocks];
     } else {
       merged.push(msg);
@@ -129,43 +136,58 @@ export async function completeAnthropicStream(
   request: ChatRequest,
   fetchImpl: FetchLike = fetch,
   onChunk?: (chunk: StreamChunk) => void,
+  opts?: { signal?: AbortSignal; promptCaching?: boolean },
 ): Promise<ChatResponse> {
   const model = request.model ?? resolved.model;
   const url = `${resolved.baseUrl.replace(/\/$/, "")}/v1/messages`;
   const system = request.messages
     .filter((m) => m.role === "system")
-    .map((m) => m.content)
+    .map((m) => flattenText(m.content))
+    .filter(Boolean)
     .join("\n\n");
+  const enableCache = opts?.promptCaching !== false && process.env.WANWU_PROMPT_CACHE !== "0";
 
   const body: Record<string, unknown> = {
     model,
     max_tokens: request.maxTokens ?? 2048,
     temperature: request.temperature ?? 0.2,
-    system: system || undefined,
+    system: system
+      ? enableCache
+        ? [{ type: "text", text: system, cache_control: { type: "ephemeral" } }]
+        : system
+      : undefined,
     messages: toAnthropicMessages(request.messages),
     stream: true,
   };
 
   if (request.tools?.length) {
-    body.tools = request.tools.map((t) => ({
+    body.tools = request.tools.map((t, idx) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters,
+      ...(enableCache && idx === request.tools!.length - 1
+        ? { cache_control: { type: "ephemeral" } }
+        : {}),
     }));
     body.tool_choice = request.toolChoice === "none" ? { type: "none" } : { type: "auto" };
   }
 
   let res: Response;
   try {
-    res = await fetchWithRetry(fetchImpl, url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": resolved.apiKey ?? "",
-        "anthropic-version": "2023-06-01",
+    res = await fetchWithRetry(
+      fetchImpl,
+      url,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": resolved.apiKey ?? "",
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-    });
+      { signal: opts?.signal },
+    );
   } catch (err) {
     throw mapNetworkError(resolved.id, err);
   }
@@ -183,14 +205,19 @@ export async function completeAnthropicStream(
   const decoder = new TextDecoder();
   let buffer = "";
   let text = "";
+  let reasoning = "";
   let usage: Usage | undefined;
   const toolCalls = new Map<number, { id: string; name: string; inputJson: string }>();
   let currentToolIndex = -1;
 
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    const { done, value } = await readStreamChunk(reader, { signal: opts?.signal });
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, "\n");
+      if (buffer.trim()) buffer += "\n\n";
+    } else {
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    }
 
     let idx: number;
     while ((idx = buffer.indexOf("\n\n")) >= 0) {
@@ -198,75 +225,119 @@ export async function completeAnthropicStream(
       buffer = buffer.slice(idx + 2);
       const lines = raw.split("\n");
       let event = "";
-      let data = "";
+      const dataLines: string[] = [];
       for (const line of lines) {
         if (line.startsWith("event:")) event = line.slice(6).trim();
-        if (line.startsWith("data:")) data = line.slice(5).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
       }
+      const data = dataLines.join("\n").trim();
       if (!data) continue;
 
+      let parsed: Record<string, unknown>;
       try {
-        const parsed = JSON.parse(data) as Record<string, unknown>;
-        if (event === "message_start") {
-          const u = (parsed.message as { usage?: { input_tokens?: number; output_tokens?: number } })
-            ?.usage;
-          if (u) {
-            const inputTokens = u.input_tokens ?? 0;
-            const outputTokens = u.output_tokens ?? 0;
-            usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens };
-          }
-        } else if (event === "message_delta") {
-          const u = parsed.usage as { output_tokens?: number } | undefined;
-          if (u?.output_tokens !== undefined) {
-            usage = {
-              inputTokens: usage?.inputTokens ?? 0,
-              outputTokens: u.output_tokens,
-              totalTokens: (usage?.inputTokens ?? 0) + u.output_tokens,
+        parsed = JSON.parse(data) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      if (event === "error" || parsed.type === "error") {
+        const errObj = (parsed.error as { type?: string; message?: string } | undefined) ?? {};
+        const errType = errObj.type ?? "stream_error";
+        const errMsg = errObj.message ?? data.slice(0, 300);
+        throw new ProviderError({
+          code: errType === "rate_limit_error" ? "rate_limit" : errType === "authentication_error" ? "auth" : "unknown",
+          provider: resolved.id,
+          message: `anthropic stream error (${errType}): ${errMsg}`,
+          hint: "Anthropic stream returned an error event; retry or check provider status.",
+        });
+      }
+
+      if (event === "message_start") {
+        const u = (
+          parsed.message as {
+            usage?: {
+              input_tokens?: number;
+              output_tokens?: number;
+              cache_read_input_tokens?: number;
+              cache_creation_input_tokens?: number;
             };
           }
-        } else if (event === "content_block_start") {
-          const block = parsed.content_block as { type?: string; id?: string; name?: string };
-          if (block?.type === "tool_use") {
-            currentToolIndex = (parsed.index as number) ?? 0;
-            toolCalls.set(currentToolIndex, {
-              id: block.id ?? "",
-              name: block.name ?? "",
-              inputJson: "",
-            });
-          }
-        } else if (event === "content_block_delta") {
-          const delta = parsed.delta as
-            | { type?: string; text?: string; partial_json?: string }
-            | undefined;
-          if (delta?.type === "text_delta" && delta.text) {
-            text += delta.text;
-            onChunk?.({ text: delta.text, done: false });
-          } else if (delta?.type === "input_json_delta" && delta.partial_json) {
-            const existing = toolCalls.get(currentToolIndex);
-            if (existing) existing.inputJson += delta.partial_json;
-          }
-        } else if (event === "message_stop") {
-          onChunk?.({ done: true });
+        )?.usage;
+        if (u) {
+          const inputTokens = u.input_tokens ?? 0;
+          const outputTokens = u.output_tokens ?? 0;
+          usage = {
+            inputTokens,
+            outputTokens,
+            totalTokens: inputTokens + outputTokens,
+            ...(typeof u.cache_read_input_tokens === "number"
+              ? { cacheReadTokens: u.cache_read_input_tokens }
+              : {}),
+            ...(typeof u.cache_creation_input_tokens === "number"
+              ? { cacheCreationTokens: u.cache_creation_input_tokens }
+              : {}),
+          };
         }
-      } catch {
-        /* ignore malformed SSE */
+      } else if (event === "message_delta") {
+        const u = parsed.usage as { output_tokens?: number } | undefined;
+        if (u?.output_tokens !== undefined) {
+          usage = {
+            ...usage,
+            inputTokens: usage?.inputTokens ?? 0,
+            outputTokens: u.output_tokens,
+            totalTokens: (usage?.inputTokens ?? 0) + u.output_tokens,
+          };
+        }
+      } else if (event === "content_block_start") {
+        const block = parsed.content_block as { type?: string; id?: string; name?: string };
+        if (block?.type === "tool_use") {
+          currentToolIndex = typeof parsed.index === "number" ? parsed.index : toolCalls.size;
+          toolCalls.set(currentToolIndex, {
+            id: block.id ?? "",
+            name: block.name ?? "",
+            inputJson: "",
+          });
+        }
+      } else if (event === "content_block_delta") {
+        const delta = parsed.delta as
+          | { type?: string; text?: string; thinking?: string; partial_json?: string }
+          | undefined;
+        if (delta?.type === "text_delta" && delta.text) {
+          text += delta.text;
+          onChunk?.({ text: delta.text, done: false });
+        } else if (delta?.type === "thinking_delta" && delta.thinking) {
+          reasoning += delta.thinking;
+          onChunk?.({ thought: delta.thinking, done: false });
+        } else if (delta?.type === "input_json_delta" && delta.partial_json) {
+          const toolIdx = typeof parsed.index === "number" ? parsed.index : currentToolIndex;
+          const existing = toolCalls.get(toolIdx);
+          if (existing) existing.inputJson += delta.partial_json;
+        }
+      } else if (event === "message_stop") {
+        onChunk?.({ done: true });
       }
     }
+    if (done) break;
   }
 
-  const finalToolCalls: ToolCall[] = [...toolCalls.values()]
-    .filter((t) => t.name)
-    .map((t) => ({
-      id: t.id || `toolu_${t.name}`,
-      name: t.name,
-      arguments: t.inputJson || "{}",
-    }));
+  const finalToolCalls: ToolCall[] = uniquifyToolCalls(
+    [...toolCalls.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, t]) => t)
+      .filter((t) => t.name)
+      .map((t) => ({
+        id: t.id || `toolu_${t.name}`,
+        name: t.name,
+        arguments: t.inputJson || "{}",
+      })),
+  );
 
   return {
     text: text.trim(),
     provider: resolved.id,
     model,
     toolCalls: finalToolCalls.length ? finalToolCalls : undefined,
+    reasoning: reasoning || undefined,
     usage,
   };
 }

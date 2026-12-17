@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG, mergeConfig } from "@wanwu/config";
-import { completeChat } from "./complete.js";
+import { completeChat, streamChat } from "./complete.js";
 import { ProviderError } from "./types.js";
 import { hasProviderCredentials, resolveProvider } from "./resolve.js";
 
@@ -288,5 +288,67 @@ describe("@wanwu/providers", () => {
     expect(blocks.some((b) => b.type === "tool_result" && b.tool_use_id === "toolu_01")).toBe(
       true,
     );
+  });
+
+  it("openai stream parses CRLF SSE, event headers, and trailing EOF tool_call chunks", async () => {
+    const config = mergeConfig(DEFAULT_CONFIG, {
+      activeProvider: "openai",
+      model: "gpt-test",
+    });
+    const ssePayload = [
+      "event: message\r\n",
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"{\\"path\\":\\"src/"}}]}}]}\r\n\r\n',
+      ": keep-alive\r\n",
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"app.ts\\"}"}}]}}]}', // no trailing newline!
+    ].join("");
+    const fetchImpl: typeof fetch = async () =>
+      new Response(ssePayload, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+
+    const res = await streamChat({
+      config,
+      env: { OPENAI_API_KEY: "sk-test" },
+      fetchImpl,
+      request: { messages: [{ role: "user", content: "read app.ts" }] },
+    });
+    expect(res.toolCalls).toHaveLength(1);
+    expect(res.toolCalls?.[0]?.name).toBe("Read");
+    expect(JSON.parse(res.toolCalls?.[0]?.arguments ?? "{}")).toEqual({ path: "src/app.ts" });
+  });
+
+  it("openai serializes malformed historical tool_call arguments as valid JSON", async () => {
+    const config = mergeConfig(DEFAULT_CONFIG, {
+      activeProvider: "openai",
+      model: "gpt-test",
+    });
+    let sentArgs = "";
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: Array<{ tool_calls?: Array<{ function?: { arguments?: string } }> }>;
+      };
+      sentArgs = parsed.messages?.[1]?.tool_calls?.[0]?.function?.arguments ?? "";
+      return fixtureFetch("openai-chat.json")(_url, init);
+    };
+
+    await completeChat({
+      config,
+      env: { OPENAI_API_KEY: "sk-test" },
+      fetchImpl,
+      request: {
+        messages: [
+          { role: "user", content: "hi" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "call_bad", name: "Read", arguments: '{"path":"unterminated' }],
+          },
+          { role: "tool", toolCallId: "call_bad", name: "Read", content: "invalid JSON arguments" },
+        ],
+      },
+    });
+    expect(() => JSON.parse(sentArgs)).not.toThrow();
+    expect(JSON.parse(sentArgs)).toEqual({ _malformed_arguments: '{"path":"unterminated' });
   });
 });

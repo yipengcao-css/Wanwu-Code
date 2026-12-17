@@ -53,4 +53,19 @@ describe("repairToolTranscript", () => {
     expect(wider[0]?.content).toBe("old");
     expect(wider.some((m) => m.role === "tool")).toBe(true);
   });
+
+  it("sanitizes corrupted historical toolCall arguments so follow-up turns never 400", () => {
+    const brokenHistory: ChatMessage[] = [
+      { role: "user", content: "查工单" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "c1", name: "Browser", arguments: '{"action":"click","target":"5329' }],
+      },
+      { role: "tool", toolCallId: "c1", name: "Browser", content: "invalid JSON arguments" },
+    ];
+    const repaired = repairToolTranscript(brokenHistory);
+    const args = repaired[1]?.toolCalls?.[0]?.arguments ?? "";
+    expect(() => JSON.parse(args)).not.toThrow();
+  });
 });

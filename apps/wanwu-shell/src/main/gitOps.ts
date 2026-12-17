@@ -1,13 +1,18 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export type ScmFile = {
   path: string;
   code: string;
   staged: boolean;
 };
+
+const GIT_SAFE_PREFIX = ["-c", "core.quotepath=false", "-c", "safe.directory=*"];
 
 function runGit(
   cwd: string,
@@ -16,7 +21,7 @@ function runGit(
   env?: NodeJS.ProcessEnv,
 ): { ok: boolean; stdout: string; stderr: string } {
   try {
-    const stdout = execFileSync("git", args, {
+    const stdout = execFileSync("git", [...GIT_SAFE_PREFIX, ...args], {
       cwd,
       encoding: "utf8",
       timeout,
@@ -25,6 +30,32 @@ function runGit(
       env: env ? { ...process.env, ...env } : undefined,
     });
     return { ok: true, stdout, stderr: "" };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return {
+      ok: false,
+      stdout: e.stdout ?? "",
+      stderr: (e.stderr || e.message || "git failed").toString(),
+    };
+  }
+}
+
+async function runGitAsync(
+  cwd: string,
+  args: string[],
+  timeout = 8000,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync("git", [...GIT_SAFE_PREFIX, ...args], {
+      cwd,
+      encoding: "utf8",
+      timeout,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+      env: env ? { ...process.env, ...env } : undefined,
+    });
+    return { ok: true, stdout: stdout ?? "", stderr: stderr ?? "" };
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     return {
@@ -140,6 +171,20 @@ export function gitBlameLine(cwd: string, rel: string, line: number): { text: st
   const n = Math.floor(line);
   if (!safe || n < 1 || !gitIsRepo(cwd)) return { text: "" };
   const r = runGit(cwd, ["blame", "-L", `${n},${n}`, "--porcelain", "--", safe]);
+  return parseBlamePorcelain(r);
+}
+
+export async function gitBlameLineAsync(cwd: string, rel: string, line: number): Promise<{ text: string }> {
+  const safe = safeRepoPath(rel);
+  const n = Math.floor(line);
+  if (!safe || n < 1) return { text: "" };
+  const check = await runGitAsync(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (!check.ok || check.stdout.trim() !== "true") return { text: "" };
+  const r = await runGitAsync(cwd, ["blame", "-L", `${n},${n}`, "--porcelain", "--", safe]);
+  return parseBlamePorcelain(r);
+}
+
+function parseBlamePorcelain(r: { ok: boolean; stdout: string }): { text: string } {
   if (!r.ok || !r.stdout.trim()) return { text: "这一行还没有提交记录" };
   const first = r.stdout.split(/\r?\n/)[0] ?? "";
   const full = first.split(" ")[0] ?? "";
@@ -260,9 +305,25 @@ export function gitPush(cwd: string): { ok: boolean; text: string } {
   return { ok: r.ok, text: text || (r.ok ? "已推送" : "推送失败") };
 }
 
+export async function gitPushAsync(cwd: string): Promise<{ ok: boolean; text: string }> {
+  const check = await runGitAsync(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (!check.ok || check.stdout.trim() !== "true") return { ok: false, text: "当前文件夹不是 Git 仓库" };
+  const r = await runGitAsync(cwd, ["push"], 20000, networkGitEnv);
+  const text = (r.stderr || r.stdout).trim().slice(0, 500);
+  return { ok: r.ok, text: text || (r.ok ? "已推送" : "推送失败") };
+}
+
 export function gitPull(cwd: string): { ok: boolean; text: string } {
   if (!gitIsRepo(cwd)) return { ok: false, text: "当前文件夹不是 Git 仓库" };
   const r = runGit(cwd, ["pull", "--no-edit"], 20000, networkGitEnv);
+  const text = (r.stderr || r.stdout).trim().slice(0, 500);
+  return { ok: r.ok, text: text || (r.ok ? "已拉取" : "拉取失败") };
+}
+
+export async function gitPullAsync(cwd: string): Promise<{ ok: boolean; text: string }> {
+  const check = await runGitAsync(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (!check.ok || check.stdout.trim() !== "true") return { ok: false, text: "当前文件夹不是 Git 仓库" };
+  const r = await runGitAsync(cwd, ["pull", "--no-edit"], 20000, networkGitEnv);
   const text = (r.stderr || r.stdout).trim().slice(0, 500);
   return { ok: r.ok, text: text || (r.ok ? "已拉取" : "拉取失败") };
 }
@@ -339,12 +400,21 @@ export function gitCommit(cwd: string, message: string): { ok: boolean; text: st
   const msg = message.trim();
   if (!msg) return { ok: false, text: "请先写提交说明" };
   if (!gitIsRepo(cwd)) return { ok: false, text: "当前文件夹不是 Git 仓库" };
-  if (!existsSync(path.join(cwd, ".git")) && !gitIsRepo(cwd)) {
-    return { ok: false, text: "当前文件夹不是 Git 仓库" };
-  }
   const staged = runGit(cwd, ["diff", "--cached", "--name-only"]);
   if (!staged.stdout.trim()) return { ok: false, text: "没有已暂存的更改。请先勾选要提交的文件。" };
   const r = runGit(cwd, ["commit", "-m", msg]);
+  const text = (r.stdout || r.stderr).trim().slice(0, 500);
+  return { ok: r.ok, text: text || (r.ok ? "已提交" : "提交失败") };
+}
+
+export async function gitCommitAsync(cwd: string, message: string): Promise<{ ok: boolean; text: string }> {
+  const msg = message.trim();
+  if (!msg) return { ok: false, text: "请先写提交说明" };
+  const check = await runGitAsync(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (!check.ok || check.stdout.trim() !== "true") return { ok: false, text: "当前文件夹不是 Git 仓库" };
+  const staged = await runGitAsync(cwd, ["diff", "--cached", "--name-only"]);
+  if (!staged.stdout.trim()) return { ok: false, text: "没有已暂存的更改。请先勾选要提交的文件。" };
+  const r = await runGitAsync(cwd, ["commit", "-m", msg], 30_000);
   const text = (r.stdout || r.stderr).trim().slice(0, 500);
   return { ok: r.ok, text: text || (r.ok ? "已提交" : "提交失败") };
 }

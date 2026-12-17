@@ -121,6 +121,10 @@ describe("runLlmAgentLoop", () => {
     expect(result.usage?.inputTokens).toBe(11);
     expect(result.usage?.outputTokens).toBe(2);
     expect(result.usage?.totalTokens).toBe(13);
+    // P0-1 regression: final assistant turn must be persisted into messages for multi-turn continuity
+    const lastMsg = result.messages[result.messages.length - 1];
+    expect(lastMsg?.role).toBe("assistant");
+    expect(lastMsg?.content).toBe("Hello world");
   });
 
   it("omits write tools from the request in ask mode", async () => {

@@ -22,6 +22,7 @@ export class LspSessionManager {
   private readonly clients = new Map<string, StdioLspClient>();
   private readonly servers: LspServerDef[];
   private readonly starting = new Map<string, Promise<StdioLspClient | undefined>>();
+  private disposed = false;
 
   constructor(private readonly opts: LspSessionManagerOptions) {
     const custom = loadLspServers(opts.workspaceRoot).servers;
@@ -54,6 +55,7 @@ export class LspSessionManager {
   }
 
   async ensureServer(serverId: string): Promise<StdioLspClient | undefined> {
+    if (this.disposed) return undefined;
     const existing = this.clients.get(serverId);
     if (existing) return existing;
     const pending = this.starting.get(serverId);
@@ -77,6 +79,10 @@ export class LspSessionManager {
       });
       try {
         await client.start();
+        if (this.disposed) {
+          client.dispose();
+          return undefined;
+        }
         this.clients.set(def.id, client);
         return client;
       } catch (err) {
@@ -149,6 +155,7 @@ export class LspSessionManager {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const c of this.clients.values()) c.dispose();
     this.clients.clear();
     this.starting.clear();

@@ -7,7 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { assertInsideWorkspace } from "./workspacePaths.js";
 
 /**
@@ -32,13 +32,31 @@ export interface CheckpointMeta {
 }
 
 const KEEP = 20;
+const SAFE_CHECKPOINT_ID = /^[A-Za-z0-9._-]+$/;
+
+function assertSafeTurnId(id: string): string {
+  if (!id || id === "." || id === ".." || !SAFE_CHECKPOINT_ID.test(id)) {
+    throw new Error(`invalid checkpoint id: ${id}`);
+  }
+  return id;
+}
 
 function checkpointsDir(root: string): string {
   return join(root, ".wanwu", "checkpoints");
 }
 
 function metaPath(root: string, id: string): string {
-  return join(checkpointsDir(root), id, "meta.json");
+  return join(checkpointsDir(root), assertSafeTurnId(id), "meta.json");
+}
+
+function resolveBackupPath(root: string, turnId: string, normRel: string): string {
+  const filesRoot = resolve(checkpointsDir(root), assertSafeTurnId(turnId), "files");
+  const candidate = resolve(filesRoot, normRel);
+  const rel = relative(filesRoot, candidate);
+  if (rel.startsWith("..") || rel === ".." || isAbsolute(rel)) {
+    throw new Error(`checkpoint backup path escapes store: ${normRel}`);
+  }
+  return candidate;
 }
 
 export function newTurnId(sessionId: string): string {
@@ -49,19 +67,27 @@ export function newTurnId(sessionId: string): string {
 }
 
 function readMeta(root: string, id: string): CheckpointMeta | undefined {
+  if (!id || id === "." || id === ".." || !SAFE_CHECKPOINT_ID.test(id)) return undefined;
   const path = metaPath(root, id);
   if (!existsSync(path)) return undefined;
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as CheckpointMeta;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as CheckpointMeta;
+    // Bind meta.id to the actual directory name so tampered meta.json cannot pivot deletes.
+    return {
+      ...parsed,
+      id,
+      files: Array.isArray(parsed.files) ? parsed.files : [],
+    };
   } catch {
     return undefined;
   }
 }
 
 function writeMeta(root: string, meta: CheckpointMeta): void {
-  const dir = join(checkpointsDir(root), meta.id);
+  const safeId = assertSafeTurnId(meta.id);
+  const dir = join(checkpointsDir(root), safeId);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(metaPath(root, meta.id), JSON.stringify(meta, null, 2), "utf8");
+  writeFileSync(metaPath(root, safeId), JSON.stringify({ ...meta, id: safeId }, null, 2), "utf8");
 }
 
 /**
@@ -69,17 +95,23 @@ function writeMeta(root: string, meta: CheckpointMeta): void {
  * Idempotent per file per turn (first backup wins — that's the pre-turn state).
  */
 export function recordFileBackup(root: string, turnId: string, sessionId: string, relPath: string): void {
-  const meta = readMeta(root, turnId) ?? {
-    id: turnId,
+  const safeId = assertSafeTurnId(turnId);
+  const abs = assertInsideWorkspace(root, relPath, { writable: true });
+  const normRel = relative(resolve(root), abs).replace(/\\/g, "/");
+  if (!normRel || normRel.startsWith("..") || isAbsolute(normRel)) {
+    throw new Error(`checkpoint path escapes workspace: ${relPath}`);
+  }
+
+  const meta = readMeta(root, safeId) ?? {
+    id: safeId,
     sessionId,
     createdAt: new Date().toISOString(),
     files: [],
   };
-  if (meta.files.some((f) => f.path === relPath)) return;
+  if (meta.files.some((f) => f.path === normRel || f.path === relPath)) return;
 
-  const abs = assertInsideWorkspace(root, relPath);
   const existed = existsSync(abs);
-  const backupPath = join(checkpointsDir(root), turnId, "files", relPath);
+  const backupPath = resolveBackupPath(root, safeId, normRel);
   mkdirSync(dirname(backupPath), { recursive: true });
   let size = 0;
   if (existed) {
@@ -88,9 +120,9 @@ export function recordFileBackup(root: string, turnId: string, sessionId: string
     size = content.byteLength;
   } else {
     // marker for "created by this turn" → delete on restore
-    writeFileSync(join(checkpointsDir(root), turnId, "files", `${relPath}.created`), "");
+    writeFileSync(resolveBackupPath(root, safeId, `${normRel}.created`), "");
   }
-  meta.files.push({ path: relPath, existed, size });
+  meta.files.push({ path: normRel, existed, size });
   writeMeta(root, meta);
 }
 
@@ -114,6 +146,9 @@ export function restoreCheckpoint(
   root: string,
   turnId: string,
 ): { restored: string[]; deleted: string[]; missing: string[] } {
+  if (!turnId || turnId === "." || turnId === ".." || !SAFE_CHECKPOINT_ID.test(turnId)) {
+    return { restored: [], deleted: [], missing: [] };
+  }
   const meta = readMeta(root, turnId);
   if (!meta) return { restored: [], deleted: [], missing: [] };
   const restored: string[] = [];
@@ -121,9 +156,10 @@ export function restoreCheckpoint(
   const missing: string[] = [];
   for (const f of meta.files) {
     try {
-      const abs = assertInsideWorkspace(root, f.path);
+      const abs = assertInsideWorkspace(root, f.path, { writable: true });
+      const normRel = relative(resolve(root), abs).replace(/\\/g, "/");
       if (f.existed) {
-        const backup = join(checkpointsDir(root), turnId, "files", f.path);
+        const backup = resolveBackupPath(root, turnId, normRel);
         if (!existsSync(backup)) {
           missing.push(f.path);
           continue;
@@ -150,7 +186,8 @@ export function pruneCheckpoints(root: string, keep = KEEP): number {
   let pruned = 0;
   for (const meta of all.slice(keep)) {
     try {
-      rmSync(join(checkpointsDir(root), meta.id), { recursive: true, force: true });
+      const safeId = assertSafeTurnId(meta.id);
+      rmSync(join(checkpointsDir(root), safeId), { recursive: true, force: true });
       pruned += 1;
     } catch {
       /* ignore */

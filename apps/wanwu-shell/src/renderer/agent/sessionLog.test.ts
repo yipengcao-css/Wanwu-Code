@@ -16,6 +16,7 @@ const log = historyToLog([
   { role: "user", content: "[MODE=agent]\n[EDITOR_CONTEXT]\nActive file: a.ts\n[/EDITOR_CONTEXT]\nfix login" },
   { role: "assistant", content: "looking" },
   { role: "tool", name: "Read", content: "1|ok" },
+  { role: "user", content: [{ type: "text", text: "[WANWU_TOOL_IMAGE] 以下是工具读取到的 1 张图片附件" }] },
 ]);
 assert.equal(log[0]?.kind, "status");
 assert.deepEqual(
@@ -26,6 +27,21 @@ assert.deepEqual(
     { kind: "tool", title: "Read", status: "completed", detail: "1|ok" },
   ],
 );
+
+const withFiles = historyToLog([
+  {
+    role: "user",
+    content:
+      "帮我分析报错\n\n[ATTACHED_FILES]\n--- 附件: vpn.log (C:\\Users\\a\\.wanwu\\attachments\\vpn.log) ---\nERROR 502\n[/ATTACHED_FILES]",
+  },
+]);
+const restoredUser = withFiles[1];
+assert.equal(restoredUser?.kind, "user");
+if (restoredUser?.kind === "user") {
+  assert.equal(restoredUser.text, "帮我分析报错");
+  assert.equal(restoredUser.files?.length, 1);
+  assert.equal(restoredUser.files?.[0]?.name, "vpn.log");
+}
 
 const todos = parseTodoToolText("1/2 completed\n● read files\n◐ write patch");
 assert.deepEqual(todos, [

@@ -78,4 +78,13 @@ describe("toolBrowser", () => {
     const r = await toolBrowser(root, { action: "navigate", url: "file:///etc/passwd" });
     expect(r.ok).toBe(false);
   });
+
+  it("recognizes download and multi-tab actions as desktop browser capabilities", async () => {
+    const root = mkdtempSync(join(tmpdir(), "wanwu-browser-dl-"));
+    for (const action of ["download", "tabs", "new_tab", "switch_tab", "close_tab"] as const) {
+      const r = await toolBrowser(root, { action, url: "https://example.test/file.png", target: "1" });
+      expect(r.ok).toBe(false);
+      expect(r.text).toContain("desktop built-in browser panel");
+    }
+  });
 });

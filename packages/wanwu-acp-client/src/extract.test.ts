@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { extractText, extractThought, extractTool, extractWorkflowState, formatPermissionSummary } from "./extract.js";
+import {
+  extractArtifact,
+  extractFocus,
+  extractSteps,
+  extractText,
+  extractThought,
+  extractTool,
+  extractWorkflowState,
+  formatPermissionSummary,
+} from "./extract.js";
 
 describe("acp extract", () => {
   it("does not treat tool dumps as chat text", () => {
@@ -95,5 +104,42 @@ describe("acp extract", () => {
     );
     expect(formatPermissionSummary("Edit", "src/a.ts")).toContain("src/a.ts");
     expect(formatPermissionSummary("WebFetch", "https://example.com")).toContain("将访问网络");
+  });
+
+  it("extracts Phase 2 steps_update, focus_update, and artifact_update", () => {
+    const steps = extractSteps({
+      update: {
+        sessionUpdate: "steps_update",
+        steps: [
+          { title: "Step A", status: "done" },
+          { title: "Step B", status: "in_progress" },
+        ],
+      },
+    });
+    expect(steps).toEqual([
+      { title: "Step A", status: "done" },
+      { title: "Step B", status: "in_progress" },
+    ]);
+    expect(
+      extractFocus({ update: { sessionUpdate: "focus_update", focus: "Running tests" } }),
+    ).toBe("Running tests");
+    const art = extractArtifact({
+      update: {
+        sessionUpdate: "artifact_update",
+        artifact: {
+          id: "art-1",
+          name: "plan.md",
+          title: "Plan",
+          summary: "Summary",
+          kind: "plan",
+          path: ".wanwu/artifacts/plan.md",
+          content: "# Plan",
+          requestFeedback: true,
+          createdAt: "2026-12-17T00:00:00Z",
+        },
+      },
+    });
+    expect(art?.kind).toBe("plan");
+    expect(art?.requestFeedback).toBe(true);
   });
 });

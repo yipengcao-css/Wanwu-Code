@@ -6,10 +6,13 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { spawnSync } from "node:child_process";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import type { PermissionMode, SandboxMode } from "@wanwu/config";
+import type { ContentPart } from "@wanwu/providers";
 import { assessBash } from "../permission.js";
-import { runSandboxed } from "./sandbox/runSandboxed.js";
+import { readFileOrAttachment } from "./attachmentReader.js";
+import { runSandboxed, runSandboxedAsync } from "./sandbox/runSandboxed.js";
 import { isIgnoredPath, loadIgnore } from "./ignore.js";
 import { PathSandboxError, assertInsideWorkspace, isDirectory } from "./workspacePaths.js";
 
@@ -20,6 +23,8 @@ export interface ToolResult {
   diff?: { path: string; before: string; after: string };
   /** True when the edit was persisted to disk (false = propose-only). */
   applied?: boolean;
+  /** Optional multimodal parts (e.g. images loaded by Read) for vision-capable models. */
+  attachments?: ContentPart[];
 }
 
 export interface EditBlock {
@@ -28,7 +33,9 @@ export interface EditBlock {
   replace_all?: boolean;
 }
 
-const WALK_MAX = 500;
+const WALK_MAX = 5000;
+const GREP_MAX_FILES = 1000;
+const GREP_MAX_MATCHES = 100;
 const SKIP_DIRS = new Set([
   "node_modules",
   ".git",
@@ -116,42 +123,28 @@ function matchGlob(relPath: string, pattern: string): boolean {
   return globToRegExp(pattern).test(path);
 }
 
-function formatNumbered(lines: string[], start: number): string {
-  return lines.map((line, i) => `${String(start + i).padStart(6)}|${line}`).join("\n");
-}
-
 export function toolRead(
   workspaceRoot: string,
   pathArg: string,
   opts?: { offset?: number; limit?: number },
 ): ToolResult {
   try {
-    const abs = assertInsideWorkspace(workspaceRoot, pathArg);
+    const abs = assertInsideWorkspace(workspaceRoot, pathArg, { allowBrowserDownloads: true });
     const rel = relative(workspaceRoot, abs).replace(/\\/g, "/");
-    if (isIgnoredPath(workspaceRoot, rel, false)) {
+    const inWorkspace = !rel.startsWith("..") && !isAbsolute(rel);
+    if (inWorkspace && isIgnoredPath(workspaceRoot, rel, false)) {
       return { ok: false, title: "Read", text: `ignored by .wanwuignore: ${rel}` };
     }
     if (!existsSync(abs) || isDirectory(abs)) {
       return { ok: false, title: "Read", text: `not a file: ${pathArg}` };
     }
-    const text = readFileSync(abs, "utf8");
-    const lines = text.split(/\r?\n/);
-    const paged = opts?.offset !== undefined || opts?.limit !== undefined;
-    const start = Math.max(1, Math.floor(opts?.offset ?? 1));
-    const count = paged ? Math.max(1, Math.floor(opts?.limit ?? 200)) : lines.length;
-    const slice = lines.slice(start - 1, start - 1 + count);
-    let numbered = formatNumbered(slice, start);
-    const remaining = lines.length - (start - 1 + slice.length);
-    if (numbered.length > 80_000) {
-      numbered = numbered.slice(0, 80_000);
-      return {
-        ok: true,
-        title: "Read",
-        text: `${numbered}\n…(truncated at 80k chars; ${lines.length} lines — use offset/limit)`,
-      };
-    }
-    const more = remaining > 0 ? `\n…(${remaining} more lines; use offset/limit)` : "";
-    return { ok: true, title: "Read", text: numbered + more };
+    const readRes = readFileOrAttachment(abs, opts);
+    return {
+      ok: readRes.ok,
+      title: "Read",
+      text: readRes.text,
+      ...(readRes.attachments?.length ? { attachments: readRes.attachments } : {}),
+    };
   } catch (err) {
     return {
       ok: false,
@@ -170,12 +163,14 @@ export function toolListDir(
 ): ToolResult {
   try {
     const rel = pathArg.trim() || ".";
-    const abs = assertInsideWorkspace(workspaceRoot, rel);
+    const abs = assertInsideWorkspace(workspaceRoot, rel, { allowBrowserDownloads: true });
     if (!existsSync(abs) || !isDirectory(abs)) {
       return { ok: false, title: "ListDir", text: `not a directory: ${rel}` };
     }
     const maxDepth = Math.min(4, Math.max(1, Math.floor(depth)));
-    const ignore = loadIgnore(workspaceRoot);
+    const relFromWs = relative(workspaceRoot, abs).replace(/\\/g, "/");
+    const inWorkspace = !relFromWs.startsWith("..") && !isAbsolute(relFromWs);
+    const ignore = inWorkspace ? loadIgnore(workspaceRoot) : () => false;
     const out: string[] = [];
     const walk = (dir: string, prefix: string, level: number): void => {
       if (out.length >= LIST_DIR_MAX) return;
@@ -236,11 +231,56 @@ export function toolGlob(workspaceRoot: string, pattern: string): ToolResult {
   walkFiles(workspaceRoot, workspaceRoot, files, WALK_MAX, loadIgnore(workspaceRoot));
   const pat = pattern.trim() || "**/*";
   const hits = files.filter((f) => matchGlob(f, pat));
+  const capped = hits.length > 200;
+  const walkCapped = files.length >= WALK_MAX;
+  const notes: string[] = [];
+  if (capped) notes.push(`showing 200 of ${hits.length} matches`);
+  if (walkCapped) notes.push(`workspace scan capped at ${WALK_MAX} files; use a narrower pattern or ListDir`);
+  const suffix = notes.length ? `\n…(${notes.join("; ")})` : "";
   return {
     ok: true,
     title: "Glob",
-    text: hits.length ? hits.slice(0, 200).join("\n") : "(no matches)",
+    text: hits.length ? hits.slice(0, 200).join("\n") + suffix : "(no matches)",
   };
+}
+
+function tryRipgrep(workspaceRoot: string, pattern: string, globPat: string): string[] | undefined {
+  if (process.env.WANWU_DISABLE_RG === "1") return undefined;
+  const args = [
+    "--no-heading",
+    "--line-number",
+    "--color=never",
+    "--ignore-case",
+    "--max-count=10",
+    "--max-filesize=512K",
+  ];
+  if (globPat && globPat !== "**/*") {
+    args.push("--glob", globPat);
+  }
+  args.push("--", pattern, ".");
+  const res = spawnSync("rg", args, {
+    cwd: workspaceRoot,
+    encoding: "utf8",
+    timeout: 10_000,
+    maxBuffer: 2 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (res.error) return undefined;
+  // rg exits 0 (matches), 1 (no matches), 2 (regex/IO error)
+  if (res.status !== 0 && res.status !== 1) return undefined;
+  const ignore = loadIgnore(workspaceRoot);
+  const out: string[] = [];
+  for (const rawLine of (res.stdout ?? "").split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const norm = rawLine.replace(/^\.[\\/]/, "").replace(/\\/g, "/");
+    const firstColon = norm.indexOf(":");
+    if (firstColon <= 0) continue;
+    const rel = norm.slice(0, firstColon);
+    if (ignore(rel, false)) continue;
+    out.push(norm.slice(0, 260));
+    if (out.length >= GREP_MAX_MATCHES) break;
+  }
+  return out;
 }
 
 export function toolGrep(workspaceRoot: string, pattern: string, globPat = "**/*"): ToolResult {
@@ -250,28 +290,42 @@ export function toolGrep(workspaceRoot: string, pattern: string, globPat = "**/*
   } catch {
     return { ok: false, title: "Grep", text: `invalid regexp: ${pattern}` };
   }
+  const rgHits = tryRipgrep(workspaceRoot, pattern, globPat);
+  if (rgHits !== undefined) {
+    const suffix = rgHits.length >= GREP_MAX_MATCHES ? `\n…(capped at ${GREP_MAX_MATCHES} matches; narrow pattern or glob)` : "";
+    return {
+      ok: true,
+      title: "Grep",
+      text: rgHits.length ? rgHits.join("\n") + suffix : "(no matches)",
+    };
+  }
   const files: string[] = [];
   walkFiles(workspaceRoot, workspaceRoot, files, WALK_MAX, loadIgnore(workspaceRoot));
   const filtered = files.filter((f) => matchGlob(f, globPat));
   const lines: string[] = [];
-  for (const rel of filtered.slice(0, 200)) {
+  const scanned = filtered.slice(0, GREP_MAX_FILES);
+  for (const rel of scanned) {
     try {
       const abs = assertInsideWorkspace(workspaceRoot, rel);
       const content = readFileSync(abs, "utf8");
       content.split(/\r?\n/).forEach((line, i) => {
-        if (re.test(line) && lines.length < 80) {
+        if (re.test(line) && lines.length < GREP_MAX_MATCHES) {
           lines.push(`${rel}:${i + 1}:${line.slice(0, 200)}`);
         }
       });
     } catch {
       /* skip */
     }
-    if (lines.length >= 80) break;
+    if (lines.length >= GREP_MAX_MATCHES) break;
   }
+  const notes: string[] = [];
+  if (lines.length >= GREP_MAX_MATCHES) notes.push(`capped at ${GREP_MAX_MATCHES} matches`);
+  if (filtered.length > GREP_MAX_FILES) notes.push(`scanned ${GREP_MAX_FILES} of ${filtered.length} matching files`);
+  const suffix = notes.length ? `\n…(${notes.join("; ")})` : "";
   return {
     ok: true,
     title: "Grep",
-    text: lines.length ? lines.join("\n") : "(no matches)",
+    text: lines.length ? lines.join("\n") + suffix : "(no matches)",
   };
 }
 
@@ -459,7 +513,7 @@ export function toolEdit(
   opts: { apply: boolean },
 ): ToolResult {
   try {
-    const abs = assertInsideWorkspace(workspaceRoot, pathArg);
+    const abs = assertInsideWorkspace(workspaceRoot, pathArg, { writable: true });
     const ignored = refuseIgnored(workspaceRoot, abs, "Edit");
     if (ignored) return ignored;
     if (!existsSync(abs) || isDirectory(abs)) {
@@ -501,7 +555,7 @@ export function toolWrite(
   opts: { apply: boolean },
 ): ToolResult {
   try {
-    const abs = assertInsideWorkspace(workspaceRoot, pathArg);
+    const abs = assertInsideWorkspace(workspaceRoot, pathArg, { writable: true });
     const ignored = refuseIgnored(workspaceRoot, abs, "Write");
     if (ignored) return ignored;
     const before = existsSync(abs) && !isDirectory(abs) ? readFileSync(abs, "utf8") : "";
@@ -527,7 +581,7 @@ export function toolWrite(
 }
 
 const SECRET_ENV_PATTERN =
-  /(_API_KEY|_API_SECRET|_TOKEN|_SECRET|_PASSWORD|_PRIVATE_KEY|AWS_SECRET|CREDENTIALS)$/i;
+  /(?:^|_)(?:API_KEY|API_SECRET|ACCESS_KEY|SECRET_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL)/i;
 
 /** Strip obvious credential env vars before spawning Bash. */
 export function minimalBashEnv(
@@ -542,22 +596,41 @@ export function minimalBashEnv(
   return out;
 }
 
+export interface ToolBashOptions {
+  /** True when caller already passed gateToolCall (only hard DENY patterns still apply). */
+  preApproved?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function checkBashPermission(
+  command: string,
+  permissionMode: PermissionMode,
+  preApproved?: boolean,
+): ToolResult | undefined {
+  const verdict = assessBash(command, permissionMode);
+  if (verdict.allow) return undefined;
+  // When gateToolCall already approved (via workspace rule or interactive user approval),
+  // allow promptable commands through, while keeping hard DENY blocks intact.
+  if (preApproved && verdict.requiresPrompt) return undefined;
+  return {
+    ok: false,
+    title: "Bash",
+    text: `Blocked by permission: ${verdict.reason}${
+      verdict.requiresPrompt ? " (requires confirmation)" : ""
+    }`,
+  };
+}
+
 export function toolBash(
   workspaceRoot: string,
   command: string,
   permissionMode: PermissionMode,
   sandbox: SandboxMode = "workspace",
+  opts?: ToolBashOptions,
 ): ToolResult {
-  const verdict = assessBash(command, permissionMode);
-  if (!verdict.allow) {
-    return {
-      ok: false,
-      title: "Bash",
-      text: `Blocked by permission: ${verdict.reason}${
-        verdict.requiresPrompt ? " (requires confirmation)" : ""
-      }`,
-    };
-  }
+  const blocked = checkBashPermission(command, permissionMode, opts?.preApproved);
+  if (blocked) return blocked;
   const env =
     process.env.WANWU_BASH_ENV === "full" ? process.env : minimalBashEnv();
   const result = runSandboxed({
@@ -565,13 +638,48 @@ export function toolBash(
     command,
     mode: sandbox,
     env,
-    timeout: 60_000,
+    timeout: opts?.timeoutMs ?? 60_000,
   });
   if (result.error) {
     return {
       ok: false,
       title: "Bash",
       text: `Sandbox error: ${result.error}`,
+    };
+  }
+  const out = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+  const code = result.status ?? 1;
+  return {
+    ok: code === 0,
+    title: "Bash",
+    text: out || `(exit ${code})`,
+  };
+}
+
+export async function toolBashAsync(
+  workspaceRoot: string,
+  command: string,
+  permissionMode: PermissionMode,
+  sandbox: SandboxMode = "workspace",
+  opts?: ToolBashOptions,
+): Promise<ToolResult> {
+  const blocked = checkBashPermission(command, permissionMode, opts?.preApproved);
+  if (blocked) return blocked;
+  const env =
+    process.env.WANWU_BASH_ENV === "full" ? process.env : minimalBashEnv();
+  const result = await runSandboxedAsync({
+    workspaceRoot,
+    command,
+    mode: sandbox,
+    env,
+    timeout: opts?.timeoutMs ?? 60_000,
+    signal: opts?.signal,
+  });
+  if (result.error) {
+    return {
+      ok: false,
+      title: "Bash",
+      text: result.error === "aborted" ? "Bash aborted by user" : `Sandbox error: ${result.error}`,
     };
   }
   const out = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();

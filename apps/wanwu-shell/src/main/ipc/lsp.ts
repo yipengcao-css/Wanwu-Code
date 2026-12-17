@@ -30,7 +30,7 @@ export function disposeLsp(): void {
   managerRoot = undefined;
 }
 
-export function onWorkspaceRootChangedForLsp(prev: string | null, next: string): void {
+export function onWorkspaceRootChangedForLsp(prev: string | null, next: string | null): void {
   if (prev && prev !== next) disposeLsp();
 }
 

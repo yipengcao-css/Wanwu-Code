@@ -62,6 +62,20 @@ describe("toolWebFetch", () => {
     expect(r.text).not.toContain("<h1>");
   });
 
+  it("blocks SSRF targets (loopback, private RFC1918, cloud metadata) by default", async () => {
+    for (const target of [
+      "http://127.0.0.1:8080/admin",
+      "http://localhost:3000",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.1/internal",
+      "http://192.168.1.1/router",
+    ]) {
+      const r = await toolWebFetch(target);
+      expect(r.ok).toBe(false);
+      expect(r.text).toMatch(/SSRF blocked/i);
+    }
+  });
+
   it("reports HTTP errors", async () => {
     const fetchImpl = (async () => new Response("nope", { status: 404 })) as typeof fetch;
     const r = await toolWebFetch("https://example.com/missing", { fetchImpl });
@@ -93,6 +107,7 @@ describe("web tools gating", () => {
   it("WebFetch allowed by workspace rule in ask mode", async () => {
     // No real network: port 9 refuses instantly; retries off for speed.
     process.env.WANWU_HTTP_RETRIES = "0";
+    process.env.WANWU_ALLOW_PRIVATE_URLS = "1";
     const root = mkdtempSync(join(tmpdir(), "wanwu-web-"));
     mkdirSync(join(root, ".wanwu"), { recursive: true });
     writeFileSync(
@@ -100,16 +115,20 @@ describe("web tools gating", () => {
       `[[rules]]\naction = "allow"\npattern = "WebFetch *"\n`,
       "utf8",
     );
-    const result = await dispatchTool(
-      { workspaceRoot: root, sessionId: "s1", permissionMode: "ask", mode: "agent" },
-      "agent",
-      "WebFetch",
-      JSON.stringify({ url: "http://127.0.0.1:9/x" }),
-    );
-    // Rule allows → tool runs; connection refused proves gating passed.
-    expect(result.text).not.toMatch(/denied|Blocked/i);
-    expect(result.text).toMatch(/fetch failed/);
-    delete process.env.WANWU_HTTP_RETRIES;
+    try {
+      const result = await dispatchTool(
+        { workspaceRoot: root, sessionId: "s1", permissionMode: "ask", mode: "agent" },
+        "agent",
+        "WebFetch",
+        JSON.stringify({ url: "http://127.0.0.1:9/x" }),
+      );
+      // Rule allows → tool runs; connection refused proves gating passed.
+      expect(result.text).not.toMatch(/denied|Blocked/i);
+      expect(result.text).toMatch(/fetch failed/);
+    } finally {
+      delete process.env.WANWU_HTTP_RETRIES;
+      delete process.env.WANWU_ALLOW_PRIVATE_URLS;
+    }
   });
 
   it("WebSearch denied by workspace rule", async () => {

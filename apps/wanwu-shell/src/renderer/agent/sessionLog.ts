@@ -1,5 +1,9 @@
+export type LogImage = { name: string; path: string; preview?: string };
+export type LogFile = { name: string; path: string; sizeBytes?: number; ext?: string };
+
 export type LogItem =
-  | { kind: "user" | "assistant" | "error" | "status" | "thought"; text: string }
+  | { kind: "user"; text: string; images?: LogImage[]; files?: LogFile[] }
+  | { kind: "assistant" | "error" | "status" | "thought"; text: string }
   | { kind: "tool"; id?: string; title: string; status: string; detail?: string; subagentId?: string };
 
 export type MessageBlock =
@@ -17,8 +21,16 @@ function clip(text: string, max = 160): string {
 }
 
 /** Collapse tool dumps to a one-line process hint. */
-export function summarizeToolDetail(_title: string, detail?: string): string {
+export function summarizeToolDetail(title: string, detail?: string): string {
   if (!detail?.trim()) return "";
+  if (title === "DraftEmail" && detail.includes("[[WANWU_MAIL_DRAFT]]")) {
+    const first = detail.split("\n").find((l) => l.startsWith("主题："));
+    return first ? clip(first, 96) : "已生成邮件草稿";
+  }
+  if (title === "CreateArtifact" && detail.includes("[[WANWU_ARTIFACT]]")) {
+    const first = detail.split("\n").find((l) => l.startsWith("已生成"));
+    return first ? clip(first, 96) : "已生成结构化文档";
+  }
   const trimmed = detail.trim();
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
@@ -91,8 +103,24 @@ export function stripPromptChrome(text: string): string {
     .replace(/\[MODE=\w+\][^\n]*\n?/g, "")
     .replace(/\[SKILLS=[^\]]*\]\n?/g, "")
     .replace(/\[EDITOR_CONTEXT\][\s\S]*?\[\/EDITOR_CONTEXT\]\n?/g, "")
+    .replace(/\[ATTACHED_FILES\][\s\S]*?\[\/ATTACHED_FILES\]\n?/g, "")
     .replace(/\s+\n/g, "\n")
     .trim();
+}
+
+function extractAttachedFilesFromPrompt(raw: string): LogFile[] {
+  const m = raw.match(/\[ATTACHED_FILES\]([\s\S]*?)\[\/ATTACHED_FILES\]/);
+  if (!m?.[1]) return [];
+  const files: LogFile[] = [];
+  for (const hit of m[1].matchAll(/^--- 附件:\s*(.+?)\s+\(([^)]+)\)\s*---$/gm)) {
+    const name = hit[1]?.trim();
+    const filePath = hit[2]?.trim();
+    if (name && filePath) {
+      const dot = name.lastIndexOf(".");
+      files.push({ name, path: filePath, ext: dot > 0 ? name.slice(dot).toLowerCase() : "" });
+    }
+  }
+  return files;
 }
 
 /** Rebuild the Agent Studio log from a persisted ACP transcript. */
@@ -102,18 +130,26 @@ export function historyToLog(history: unknown[]): LogItem[] {
     if (!raw || typeof raw !== "object") continue;
     const m = raw as { role?: string; content?: unknown; name?: string };
     if (m.role === "user") {
-      const t = stripPromptChrome(flattenContent(m.content));
-      if (t) log.push({ kind: "user", text: t });
+      const rawText = flattenContent(m.content).trim();
+      if (rawText.startsWith("[WANWU_TOOL_IMAGE]")) continue;
+      const files = extractAttachedFilesFromPrompt(rawText);
+      const t = stripPromptChrome(rawText);
+      if (t || files.length) {
+        log.push({ kind: "user", text: t, ...(files.length ? { files } : {}) });
+      }
     } else if (m.role === "assistant") {
       const t = flattenContent(m.content).trim();
       if (t) log.push({ kind: "assistant", text: t });
     } else if (m.role === "tool") {
       const detail = flattenContent(m.content).trim();
+      const toolTitle = String(m.name ?? "tool");
       log.push({
         kind: "tool",
-        title: String(m.name ?? "tool"),
+        title: toolTitle,
         status: "completed",
-        detail: detail ? detail.slice(0, 4000) : undefined,
+        detail: detail
+          ? detail.slice(0, toolTitle === "DraftEmail" || toolTitle === "CreateArtifact" ? 64_000 : 4000)
+          : undefined,
       });
     }
   }

@@ -1,4 +1,4 @@
-import { uniquifyToolCalls, type ChatMessage, type ToolCall } from "@wanwu/providers";
+import { sanitizeToolArguments, uniquifyToolCalls, type ChatMessage, type ToolCall } from "@wanwu/providers";
 
 /**
  * Make a chat transcript acceptable to OpenAI-compatible APIs.
@@ -16,7 +16,10 @@ export function repairToolTranscript(messages: ChatMessage[]): ChatMessage[] {
       continue;
     }
     const original = message.toolCalls;
-    const calls = uniquifyToolCalls(original);
+    const calls = uniquifyToolCalls(original).map((call) => ({
+      ...call,
+      arguments: sanitizeToolArguments(call.arguments),
+    }));
     const following: ChatMessage[] = [];
     let j = i + 1;
     while (j < messages.length && messages[j]?.role === "tool") {

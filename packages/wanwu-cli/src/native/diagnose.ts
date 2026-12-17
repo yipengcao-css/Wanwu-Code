@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { loadWanwuConfig } from "@wanwu/config";
 import type { ToolResult } from "./tools.js";
 
 const TIMEOUT_MS = 90_000;
@@ -17,6 +18,17 @@ export interface DiagnoseStep {
  * Returns undefined when no known checker applies.
  */
 export function detectDiagnoseStep(cwd: string): DiagnoseStep | undefined {
+  try {
+    const custom = loadWanwuConfig(cwd).config.verify?.diagnoseCommand?.trim();
+    if (custom) {
+      const parts = custom.split(/\s+/).filter(Boolean);
+      if (parts.length) {
+        return { command: parts[0]!, args: parts.slice(1), label: custom };
+      }
+    }
+  } catch {
+    /* ignore broken config during diagnose detection */
+  }
   const has = (p: string) => existsSync(join(cwd, p));
 
   if (has("tsconfig.json")) {

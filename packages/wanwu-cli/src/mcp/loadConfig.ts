@@ -92,8 +92,12 @@ function parseMcpToml(text: string): McpServerConfig[] {
 }
 
 function loadServersFromFile(path: string): McpServerConfig[] {
-  const text = readFileSync(path, "utf8");
-  return path.endsWith(".toml") ? parseMcpToml(text) : parseMcpJson(text);
+  try {
+    const text = readFileSync(path, "utf8");
+    return path.endsWith(".toml") ? parseMcpToml(text) : parseMcpJson(text);
+  } catch {
+    return [];
+  }
 }
 
 function mergeServersByName(

@@ -26,6 +26,7 @@ import {
   setRenameNotifier,
 } from "../editor/lspFeatures";
 import { SourceControl } from "../scm/SourceControl";
+import { BrowserPane } from "../browser/BrowserPane";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { applyHunkChoices, diffHunks } from "../agent/diffHunks";
 import { DiffReview } from "../agent/DiffReview";
@@ -80,6 +81,10 @@ export function App() {
     [diagnostics, scanned],
   );
   const [termOpen, setTermOpen] = useState(initial.termOpen);
+  const [termMounted, setTermMounted] = useState(initial.termOpen);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [browserMounted, setBrowserMounted] = useState(false);
+  const [browserReqUrl, setBrowserReqUrl] = useState<{ url: string; n: number } | null>(null);
   const [sideTab, setSideTab] = useState<"files" | "search" | "scm" | "problems">("files");
   const [revealDir, setRevealDir] = useState<string | null>(null);
   const [splitPath, setSplitPath] = useState<string | null>(null);
@@ -102,12 +107,15 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
   const changeTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const [perm, setPerm] = useState<{
-    id: number;
-    toolName: string;
-    summary: string;
-    risk?: string;
-  } | null>(null);
+  const [permQueue, setPermQueue] = useState<
+    Array<{
+      id: number;
+      toolName: string;
+      summary: string;
+      risk?: string;
+    }>
+  >([]);
+  const perm = permQueue[0] ?? null;
   const [edits, setEdits] = useState<Array<{ path: string; before: string; after: string }>>([]);
   const [acceptedHunks, setAcceptedHunks] = useState<Record<string, boolean>>({});
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -116,6 +124,15 @@ export function App() {
   const [recentFiles, setRecentFiles] = useState<string[]>([]);
   const [addSelectionTick, setAddSelectionTick] = useState(0);
   const [modelLabel, setModelLabel] = useState("");
+  const [guardBadge, setGuardBadge] = useState<{
+    sandbox: string;
+    permission: string;
+    managed: boolean;
+  }>({ sandbox: "workspace", permission: "ask", managed: false });
+  const [kustoBadge, setKustoBadge] = useState<{ enabled: boolean; count: number }>({
+    enabled: true,
+    count: 19,
+  });
 
   useEffect(() => {
     setRecentFiles((prev) => rememberViewed(prev, activePath));
@@ -198,15 +215,26 @@ export function App() {
       setModelLabel(
         s.model?.trim() ? `${s.activeProvider}/${s.model}` : "未配置模型",
       );
+      setGuardBadge({
+        sandbox: s.sandbox || "workspace",
+        permission: s.permissionMode || "ask",
+        managed: Boolean(s.managedPolicy),
+      });
     });
   }, []);
+
+  useEffect(() => {
+    if (termOpen && !termMounted) setTermMounted(true);
+  }, [termOpen, termMounted]);
 
   useEffect(() => {
     return window.wanwu.shell.onToggleTerminal(() => setTermOpen((v) => !v));
   }, []);
 
   useEffect(() => {
-    const offP = window.wanwu.acp.onPermission((req) => setPerm(req));
+    const offP = window.wanwu.acp.onPermission((req) =>
+      setPermQueue((prev) => (prev.some((p) => p.id === req.id) ? prev : [...prev, req])),
+    );
     const offE = window.wanwu.acp.onEdit((e) =>
       setEdits((prev) => {
         const rest = prev.filter((x) => x.path !== e.path);
@@ -267,16 +295,45 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    return window.wanwu.workspace.onChanged((dir) => {
+    return window.wanwu.browser.onOpenPanel((payload) => {
+      setBrowserMounted(true);
+      setBrowserOpen(true);
+      if (payload?.url) {
+        setBrowserReqUrl({ url: payload.url, n: Date.now() });
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    void window.wanwu.kusto
+      .getStatus()
+      .then((k) => setKustoBadge({ enabled: k.enabled, count: k.builtinClusterCount }))
+      .catch(() => undefined);
+  }, [settingsOpen]);
+
+  useEffect(() => {
+    const offChanged = window.wanwu.workspace.onChanged((dir) => {
       setRoot(dir);
       setTabs([]);
       setActivePath(null);
       setSelection(null);
       setRecentFiles([]);
       setDiagnostics({});
+      setScmDiff(null);
+      setEdits([]);
+      setPermQueue([]);
       void window.wanwu.lsp.dispose();
-      setStatus(`工作区 · ${dir}`);
+      setStatus(dir ? `工作区 · ${dir}` : "已切换为新会话（发送首条消息将自动创建新工作区）");
     });
+    const offRenamed = window.wanwu.workspace.onRenamed(({ to, ticketNumber }) => {
+      setRoot(to);
+      void window.wanwu.lsp.dispose();
+      setStatus(`工作区已自动命名为 SR#${ticketNumber}`);
+    });
+    return () => {
+      offChanged();
+      offRenamed();
+    };
   }, []);
 
   useEffect(() => {
@@ -530,7 +587,8 @@ export function App() {
     setStatus(`已保存 · ${activeTab.path}`);
   }, [activeTab]);
 
-  const showEditor = tabs.length > 0 || Boolean(review) || Boolean(scmDiff);
+  const hasCodeView = tabs.length > 0 || Boolean(review) || Boolean(scmDiff);
+  const showEditor = hasCodeView || browserOpen;
 
   const style = {
     ["--ww-files-w" as string]: `${filesW}px`,
@@ -546,6 +604,11 @@ export function App() {
         onOpenFolder={() => void openFolder()}
         onOpenRecent={(dir) => void openRecent(dir)}
         recentWorkspaces={recentWorkspaces}
+        browserOpen={browserOpen}
+        onToggleBrowser={() => {
+          setBrowserMounted(true);
+          setBrowserOpen((v) => !v);
+        }}
         onToggleTerminal={() => setTermOpen((v) => !v)}
         onSave={() => void saveActive()}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -649,7 +712,37 @@ export function App() {
         />
         {showEditor ? (
         <section className="editor-pane">
-          {review ? (
+          {hasCodeView && browserMounted ? (
+            <div className="center-mode-bar" role="tablist" aria-label="中间工作区切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!browserOpen}
+                className={`center-mode-tab${!browserOpen ? " active" : ""}`}
+                onClick={() => setBrowserOpen(false)}
+              >
+                代码编辑器
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={browserOpen}
+                className={`center-mode-tab${browserOpen ? " active" : ""}`}
+                onClick={() => setBrowserOpen(true)}
+              >
+                内置浏览器
+              </button>
+            </div>
+          ) : null}
+          {browserMounted ? (
+            <BrowserPane
+              visible={browserOpen}
+              requestedUrl={browserReqUrl}
+              onClose={() => setBrowserOpen(false)}
+              onStatus={setStatus}
+            />
+          ) : null}
+          {!browserOpen && review ? (
             <DiffReview
               path={review.path}
               hunks={reviewHunks}
@@ -691,7 +784,7 @@ export function App() {
               onRejectAll={edits.length > 1 ? () => setEdits([]) : undefined}
             />
           ) : null}
-          {tabs.length > 0 || scmDiff ? (
+          {!browserOpen && (tabs.length > 0 || scmDiff) ? (
             <Suspense fallback={<div className="empty">加载编辑器…</div>}>
               <MonacoPane
                 tabs={tabs}
@@ -804,27 +897,47 @@ export function App() {
         </aside>
       </div>
       {termOpen ? (
-        <>
-          <SplitHandle
-            orientation="horizontal"
-            onDrag={(d) => setTermH((h) => Math.min(480, Math.max(120, h - d)))}
+        <SplitHandle
+          orientation="horizontal"
+          onDrag={(d) => setTermH((h) => Math.min(480, Math.max(120, h - d)))}
+        />
+      ) : null}
+      {termMounted ? (
+        <div
+          className="terminal-drawer"
+          style={termOpen ? undefined : { display: "none" }}
+        >
+          <TerminalPane
+            key={root ?? "no-ws"}
+            active={termOpen}
+            onOutput={(data) => {
+              const clean = data.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+              if (!clean) return;
+              setTermTail((prev) => `${prev}${clean}`.slice(-4000));
+            }}
           />
-          <div className="terminal-drawer">
-            <TerminalPane
-              key={root ?? "no-ws"}
-              active={termOpen}
-              onOutput={(data) => {
-                const clean = data.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
-                if (!clean) return;
-                setTermTail((prev) => `${prev}${clean}`.slice(-4000));
-              }}
-            />
-          </div>
-        </>
+        </div>
       ) : null}
       <footer className="status">
         <span className={`status-dot${hasApiKey === false ? " warn" : ""}`} />
         <span>{status}</span>
+        <button
+          type="button"
+          className={`status-guard${guardBadge.managed ? " managed" : ""}`}
+          onClick={() => setSettingsOpen(true)}
+          title="点击配置沙箱、权限与企业策略（已开启 DLP 密钥脱敏）"
+        >
+          {guardBadge.managed ? "企业策略 · " : ""}
+          沙箱:{guardBadge.sandbox} · 权限:{guardBadge.permission} · DLP
+        </button>
+        <button
+          type="button"
+          className={`status-guard${kustoBadge.enabled ? " kusto-on" : ""}`}
+          onClick={() => setSettingsOpen(true)}
+          title="原生内置 Kusto MCP（点击查看集群与 Azure CLI 登录状态）"
+        >
+          Kusto MCP:{kustoBadge.enabled ? `${kustoBadge.count}集群` : "关闭"}
+        </button>
         <span className="status-hotkeys">
           F1 命令面板 · Ctrl/Cmd+, 设置 · Ctrl/Cmd+I Agent · Ctrl/Cmd+` 终端 · Ctrl+K 内联编辑/终端命令 · Tab 接受预测 · Alt+→ 接受一词
         </span>
@@ -839,28 +952,34 @@ export function App() {
             ? `${s.activeProvider}/${s.model}`
             : "未配置模型";
           setModelLabel(label);
+          setGuardBadge({
+            sandbox: s.sandbox || "workspace",
+            permission: s.permissionMode || "ask",
+            managed: Boolean(s.managedPolicy),
+          });
           setStatus(s.model?.trim() ? `已更新模型 · ${label}` : "已保存设置");
         }}
       />
 
       {perm ? (
         <ConfirmModal
-          title={`权限 · ${perm.toolName}`}
+          title={`权限 · ${perm.toolName}${permQueue.length > 1 ? ` (1/${permQueue.length})` : ""}`}
+          risk={perm.risk}
           body={`${perm.summary}\n风险：${riskLabel(perm.risk)}`}
           acceptLabel="允许一次"
           sessionLabel="本会话允许"
           rejectLabel="拒绝"
           onAccept={() => {
             void window.wanwu.acp.respondPermission(perm.id, "allow-once");
-            setPerm(null);
+            setPermQueue((prev) => prev.slice(1));
           }}
           onSession={() => {
             void window.wanwu.acp.respondPermission(perm.id, "allow-session");
-            setPerm(null);
+            setPermQueue((prev) => prev.slice(1));
           }}
           onReject={() => {
             void window.wanwu.acp.respondPermission(perm.id, "deny");
-            setPerm(null);
+            setPermQueue((prev) => prev.slice(1));
           }}
         />
       ) : null}

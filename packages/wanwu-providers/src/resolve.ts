@@ -10,9 +10,15 @@ const DEFAULT_BASE: Record<ProviderId, string> = {
 };
 
 function normalizeOpenAiBase(baseUrl: string): string {
-  const trimmed = baseUrl.replace(/\/$/, "");
+  const trimmed = baseUrl.replace(/\/+$/, "");
   if (!trimmed) return trimmed;
-  if (/\/v\d+$/i.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    // Preserve explicit non-root API paths (e.g. /v1beta/openai, /openai/deployments/...)
+    if (parsed.pathname && parsed.pathname !== "/") return trimmed;
+  } catch {
+    if (/\/v\d+$/i.test(trimmed)) return trimmed;
+  }
   return `${trimmed}/v1`;
 }
 

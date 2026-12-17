@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { listSkillSandboxRoots } from "@wanwu/skills";
 
 export class PathSandboxError extends Error {
@@ -17,15 +17,32 @@ function escapeCheck(root: string, candidate: string, userPath: string): void {
   }
 }
 
+/** Resolve realpath of `candidate` or its nearest existing ancestor to catch symlinked parent dirs. */
+function resolveRealTarget(candidate: string): string {
+  if (existsSync(candidate)) return safeRealpath(candidate);
+  const tail: string[] = [];
+  let cur = candidate;
+  while (true) {
+    const parent = dirname(cur);
+    if (parent === cur) return candidate;
+    tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+    cur = parent;
+    if (existsSync(cur)) {
+      return join(safeRealpath(cur), ...tail);
+    }
+  }
+}
+
 function tryInsideRoot(root: string, candidate: string, userPath: string): string | undefined {
   try {
     escapeCheck(root, candidate, userPath);
     if (normalizedIncludesSsh(candidate)) {
       throw new PathSandboxError(`refuses .ssh path: ${userPath}`);
     }
-    if (existsSync(candidate)) {
-      const real = safeRealpath(candidate);
-      escapeCheck(safeRealpath(root), real, userPath);
+    const real = resolveRealTarget(candidate);
+    escapeCheck(safeRealpath(root), real, userPath);
+    if (normalizedIncludesSsh(real)) {
+      throw new PathSandboxError(`refuses .ssh path: ${userPath}`);
     }
     return candidate;
   } catch (err) {
@@ -35,30 +52,68 @@ function tryInsideRoot(root: string, candidate: string, userPath: string): strin
 }
 
 function normalizedIncludesSsh(normalized: string): boolean {
-  return normalized.includes(`${sep}.ssh${sep}`) || normalized.endsWith(`${sep}.ssh`);
+  const lower = normalized.toLowerCase();
+  const s = sep.toLowerCase();
+  return lower.includes(`${s}.ssh${s}`) || lower.endsWith(`${s}.ssh`);
 }
 
-export function assertInsideWorkspace(workspaceRoot: string, userPath: string): string {
+function expandHomePrefix(userPath: string, home: string): string {
+  if (userPath === "~") return home;
+  if (userPath.startsWith("~/") || userPath.startsWith("~\\")) {
+    return join(home, userPath.slice(2));
+  }
+  return userPath;
+}
+
+export function getBrowserDownloadRoot(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  const override = env.WANWU_BROWSER_DOWNLOAD_DIR?.trim();
+  if (override) return resolve(expandHomePrefix(override, home));
+  return join(home, ".wanwu", "browser-downloads");
+}
+
+export function getUserAttachmentsRoot(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  const override = env.WANWU_ATTACHMENTS_DIR?.trim();
+  if (override) return resolve(expandHomePrefix(override, home));
+  return join(home, ".wanwu", "attachments");
+}
+
+export function assertInsideWorkspace(
+  workspaceRoot: string,
+  userPath: string,
+  opts?: { allowBrowserDownloads?: boolean; allowAttachments?: boolean; writable?: boolean },
+): string {
   const root = resolve(workspaceRoot);
   const rootReal = safeRealpath(root);
-  const candidate = isAbsolute(userPath) ? resolve(userPath) : resolve(root, userPath);
+  const home = homedir();
+  const expanded = expandHomePrefix(userPath, home);
+  const candidate = isAbsolute(expanded) ? resolve(expanded) : resolve(root, expanded);
   const normalized = normalize(candidate);
 
   const inWorkspace = tryInsideRoot(root, normalized, userPath);
   if (inWorkspace) return inWorkspace;
 
-  const home = homedir();
-  for (const extra of listSkillSandboxRoots(process.env, home)) {
-    const hit = tryInsideRoot(extra, normalized, userPath);
-    if (hit) return hit;
+  if (!opts?.writable) {
+    const extraRoots = [...listSkillSandboxRoots(process.env, home)];
+    if (opts?.allowBrowserDownloads || opts?.allowAttachments) {
+      extraRoots.push(getBrowserDownloadRoot(process.env, home));
+      extraRoots.push(getUserAttachmentsRoot(process.env, home));
+    }
+    for (const extra of extraRoots) {
+      const hit = tryInsideRoot(extra, normalized, userPath);
+      if (hit) return hit;
+    }
   }
 
   escapeCheck(root, normalized, userPath);
-  if (existsSync(normalized)) {
-    const real = safeRealpath(normalized);
-    escapeCheck(rootReal, real, userPath);
-  }
-  if (normalizedIncludesSsh(normalized)) {
+  const real = resolveRealTarget(normalized);
+  escapeCheck(rootReal, real, userPath);
+  if (normalizedIncludesSsh(normalized) || normalizedIncludesSsh(real)) {
     throw new PathSandboxError(`refuses .ssh path: ${userPath}`);
   }
   return normalized;

@@ -7,7 +7,7 @@ export { parseGitPorcelain, scmCodeForPath } from "../shared/scm.js";
 export function gitStatus(cwd: string): GitStatusEntry[] {
   if (!cwd) return [];
   try {
-    const stdout = execFileSync("git", ["status", "--porcelain=v1"], {
+    const stdout = execFileSync("git", ["-c", "core.quotepath=false", "-c", "safe.directory=*", "status", "--porcelain=v1"], {
       cwd,
       encoding: "utf8",
       timeout: 4000,

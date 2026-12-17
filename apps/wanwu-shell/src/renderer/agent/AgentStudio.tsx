@@ -9,6 +9,26 @@ import {
 } from "./mentionComplete";
 import { contextEstimate, contextPercent, contextWindowFor } from "./contextMeter";
 import { MessageBody, ToolChip } from "./MessageBody";
+import { MailDraftCard, parseMailDraft } from "./MailDraftCard";
+import {
+  ArtifactCard,
+  ArtifactModal,
+  parseArtifactFromToolDetail,
+  type ArtifactPayload,
+} from "./ArtifactCard";
+import {
+  AskUserCard,
+  type AskUserReplyPayload,
+  type AskUserRequestPayload,
+} from "./AskUserCard";
+import { LiveProgressBar, type LiveStepRow } from "./LiveProgressBar";
+import {
+  matchSlashQuery,
+  parseSlashSubmission,
+  type SlashCommandDef,
+} from "./slashCommands";
+import { MicIcon, VoiceInputBar } from "./VoiceInputBar";
+import { useVoiceInput } from "./useVoiceInput";
 import { modelsForProvider } from "./modelPresets";
 import {
   appendStreamText,
@@ -71,6 +91,22 @@ type ChatSession = {
 };
 
 type PendingImage = { id: string; name: string; path: string; preview?: string };
+type PendingFile = { id: string; name: string; path: string; sizeBytes: number; ext: string };
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fileBadgeLabel(ext?: string, name?: string): string {
+  const raw = (ext || (name?.includes(".") ? name.slice(name.lastIndexOf(".")) : ""))
+    .replace(/^\./, "")
+    .toUpperCase()
+    .slice(0, 5);
+  return raw || "FILE";
+}
 
 function newLocalId(): string {
   return `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -145,10 +181,14 @@ export function AgentStudio(props: {
   const [activeSug, setActiveSug] = useState(0);
   const [mentionOpen, setMentionOpen] = useState(true);
   const [images, setImages] = useState<PendingImage[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<PendingFile[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [queued, setQueued] = useState(0);
   const [lastCkpt, setLastCkpt] = useState<string | null>(null);
-  const [lastUsage, setLastUsage] = useState<{ in?: number; out?: number } | null>(null);
+  const [lastUsage, setLastUsage] = useState<{ in?: number; out?: number; cacheRead?: number } | null>(null);
   const [todos, setTodos] = useState<TodoRow[]>([]);
+  const [stickToBottom, setStickToBottom] = useState(true);
+  const logRef = useRef<HTMLDivElement>(null);
   const [includeSelection, setIncludeSelection] = useState(true);
   const [planDraft, setPlanDraft] = useState<string | null>(null);
   const [debugWaiting, setDebugWaiting] = useState(false);
@@ -172,24 +212,106 @@ export function AgentStudio(props: {
   const [modelBusy, setModelBusy] = useState(false);
   const [libraryText, setLibraryText] = useState("");
   const [workflowState, setWorkflowState] = useState<WorkflowState | null>(null);
+  const [liveSteps, setLiveSteps] = useState<LiveStepRow[]>([]);
+  const [liveFocus, setLiveFocus] = useState("");
+  const [activeArtifact, setActiveArtifact] = useState<ArtifactPayload | null>(null);
+  const [askQueue, setAskQueue] = useState<AskUserRequestPayload[]>([]);
+  const [slashOpen, setSlashOpen] = useState(true);
+  const [activeSlashIdx, setActiveSlashIdx] = useState(0);
+  const [compacting, setCompacting] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; name: string; path?: string } | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileSkillsHydrated = useRef(false);
   const activeLocalIdRef = useRef(activeLocalId);
   const chatsRef = useRef(chats);
   const busyRef = useRef(false);
-  const queueRef = useRef<Array<{ prompt: string; images: PendingImage[] }>>([]);
+  const autoOpenedMailRef = useRef<Set<string>>(new Set());
+  const onStatusRef = useRef(props.onStatus);
+  onStatusRef.current = props.onStatus;
+  const queueRef = useRef<
+    Array<{
+      prompt: string;
+      images: PendingImage[];
+      files?: PendingFile[];
+      mode?: WanwuMode;
+      userLabel?: string;
+      fromQueue?: boolean;
+    }>
+  >([]);
   const sendRef = useRef<
     (override?: {
       prompt: string;
       images: PendingImage[];
+      files?: PendingFile[];
       mode?: WanwuMode;
       userLabel?: string;
+      fromQueue?: boolean;
     }) => Promise<void>
   >(async () => undefined);
   activeLocalIdRef.current = activeLocalId;
   chatsRef.current = chats;
 
   const active = chats.find((c) => c.localId === activeLocalId) ?? chats[0]!;
+
+  const voice = useVoiceInput({
+    enabled: props.enabled,
+    onFocusComposer: () => {
+      inputRef.current?.focus();
+    },
+    onStatus: (msg) => props.onStatus(msg),
+    onTranscript: (spoken, meta) => {
+      const cleaned = spoken.trim();
+      if (!cleaned) return;
+      if (meta.autoSend) {
+        const current = text.trim();
+        const combined = current ? `${current} ${cleaned}` : cleaned;
+        const sendImgs = images.slice();
+        const sendFiles = attachedFiles.slice();
+        setText("");
+        setImages([]);
+        setAttachedFiles([]);
+        void sendRef.current({
+          prompt: combined,
+          images: sendImgs,
+          files: sendFiles,
+          userLabel: combined,
+        });
+        return;
+      }
+      setText((prev) => {
+        const el = inputRef.current;
+        if (el && document.activeElement === el) {
+          const start = el.selectionStart ?? prev.length;
+          const end = el.selectionEnd ?? prev.length;
+          const before = prev.slice(0, start);
+          const after = prev.slice(end);
+          const padLeft = before && !/\s$/.test(before) ? " " : "";
+          const padRight = after && !/^\s/.test(after) ? " " : "";
+          const next = `${before}${padLeft}${cleaned}${padRight}${after}`;
+          const nextCaret = before.length + padLeft.length + cleaned.length;
+          requestAnimationFrame(() => {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+            setCursor(nextCaret);
+          });
+          return next;
+        }
+        const sep = prev.trim() && !/\s$/.test(prev) ? " " : "";
+        const next = `${prev}${sep}${cleaned}`;
+        requestAnimationFrame(() => {
+          inputRef.current?.focus();
+          setCursor(next.length);
+        });
+        return next;
+      });
+    },
+  });
+
+  useEffect(() => {
+    const el = logRef.current;
+    if (!el || !stickToBottom) return;
+    el.scrollTop = el.scrollHeight;
+  }, [active.log, stickToBottom, todos]);
 
   useEffect(() => {
     if (!props.workspaceRoot) {
@@ -225,6 +347,28 @@ export function AgentStudio(props: {
   useEffect(() => {
     return window.wanwu.shell.onFocusAgent(() => inputRef.current?.focus());
   }, []);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  async function openImagePreview(img: { name: string; path: string; preview?: string }): Promise<void> {
+    if (img.preview) {
+      setLightbox({ src: img.preview, name: img.name, path: img.path });
+      return;
+    }
+    try {
+      const src = await window.wanwu.media.readDataUrl(img.path);
+      setLightbox({ src, name: img.name, path: img.path });
+    } catch (err) {
+      props.onStatus(`无法预览图片：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   useEffect(() => {
     setIncludeSelection(true);
@@ -326,6 +470,10 @@ export function AgentStudio(props: {
     () => (token && mentionOpen ? completeMentions(token.partial, files) : []),
     [token, files, mentionOpen],
   );
+  const slashMatches = useMemo(
+    () => (!suggestions.length && slashOpen ? matchSlashQuery(text, cursor) : []),
+    [suggestions.length, slashOpen, text, cursor],
+  );
 
   function insertMention(sug: MentionSuggestion): void {
     if (!token) return;
@@ -342,10 +490,54 @@ export function AgentStudio(props: {
     });
   }
 
+  function resetSessionTransientState(): void {
+    setTodos([]);
+    setLiveSteps([]);
+    setLiveFocus("");
+    setActiveArtifact(null);
+    setAskQueue([]);
+    setDebugWaiting(false);
+    setWorkflowState(null);
+    setPlanDraft(null);
+    setLastCkpt(null);
+    setLastUsage(null);
+    setLastPrompt(null);
+    setImages([]);
+    setAttachedFiles([]);
+  }
+
   const prevRootRef = useRef<string | null>(null);
+  const renamedRootRef = useRef<string | null>(null);
+  const autoCreatedRootRef = useRef<string | null>(null);
+  const workspaceClearedRef = useRef(false);
+
+  useEffect(() => {
+    return window.wanwu.workspace.onRenamed(({ to, ticketNumber }) => {
+      renamedRootRef.current = to;
+      patchActive((prev) => [
+        ...prev,
+        { kind: "status", text: `已根据查询到的工单号自动将工作区命名为 SR#${ticketNumber}` },
+      ]);
+    });
+  }, []);
+
   useEffect(() => {
     const next = props.workspaceRoot;
-    if (!next) return;
+    if (!next) {
+      prevRootRef.current = null;
+      return;
+    }
+    workspaceClearedRef.current = false;
+    if (renamedRootRef.current && renamedRootRef.current === next) {
+      renamedRootRef.current = null;
+      prevRootRef.current = next;
+      return;
+    }
+    if (autoCreatedRootRef.current && autoCreatedRootRef.current === next) {
+      autoCreatedRootRef.current = null;
+      prevRootRef.current = next;
+      return;
+    }
     const switched = Boolean(prevRootRef.current && prevRootRef.current !== next);
     prevRootRef.current = next;
     if (switched) {
@@ -353,16 +545,15 @@ export function AgentStudio(props: {
       busyRef.current = false;
       queueRef.current = [];
       setQueued(0);
-      setTodos([]);
-      setDebugWaiting(false);
+      resetSessionTransientState();
     }
     void (async () => {
       try {
-        await window.wanwu.acp.ensure();
         const { sessions } = await window.wanwu.acp.listSessions();
         if (!sessions.length) {
           if (switched) {
             const id = newLocalId();
+            activeLocalIdRef.current = id;
             setChats([
               {
                 localId: id,
@@ -392,6 +583,7 @@ export function AgentStudio(props: {
             },
           ],
         }));
+        activeLocalIdRef.current = mapped[0]!.localId;
         setChats(mapped);
         setActiveLocalId(mapped[0]!.localId);
         const first = mapped[0]!;
@@ -428,6 +620,55 @@ export function AgentStudio(props: {
         const waiting = parseDebugWaiting(tool.title, tool.detail);
         if (waiting !== null) setDebugWaiting(waiting);
         patchActive((prev) => upsertToolLog(prev, tool));
+        if (tool.title === "DraftEmail" && tool.status === "completed") {
+          const draft = parseMailDraft(tool.detail);
+          const key = tool.id || draft?.subject || "";
+          if (draft && key && !autoOpenedMailRef.current.has(key)) {
+            autoOpenedMailRef.current.add(key);
+            void window.wanwu.mail
+              .getProfile()
+              .then((p) => {
+                const mode = p.autoOpenMode ?? (p.autoOpenDraft ? "outlook" : "off");
+                if (mode === "off") return;
+                const payload = {
+                  to: draft.to,
+                  cc: draft.cc,
+                  subject: draft.subject,
+                  html: draft.html,
+                  text: draft.text,
+                  suggestedFileName: draft.suggestedFileName,
+                };
+                if (mode === "mailto") {
+                  return window.wanwu.mail.openMailto(payload).then((res) => {
+                    if (res.ok) {
+                      const msg = res.truncated
+                        ? "已自动通过 mailto 启动邮件客户端（正文较长已截断；完整富文本已复制到剪贴板，在正文 Ctrl+A → Ctrl+V 即可）"
+                        : "已自动通过 mailto 启动默认邮件客户端 ✓（完整富文本 HTML 已同步复制到剪贴板）";
+                      onStatusRef.current(msg);
+                      patchActive((prev) => [...prev, { kind: "status", text: msg }]);
+                    } else {
+                      const errMsg = `自动 mailto 启动失败：${res.error || "请检查系统默认邮件客户端设置"}`;
+                      onStatusRef.current(errMsg);
+                      patchActive((prev) => [...prev, { kind: "status", text: errMsg }]);
+                    }
+                  });
+                }
+                return window.wanwu.mail.openEml(payload).then((res) => {
+                  if (res.ok) {
+                    const msg =
+                      res.method === "outlook-com"
+                        ? "已自动在 Outlook 中打开富文本草稿 ✓"
+                        : res.method === "mailto"
+                          ? "已自动通过 mailto 启动默认邮件客户端（完整富文本已复制到剪贴板）"
+                          : "已自动在 Outlook / 邮件客户端打开草稿 ✓";
+                    onStatusRef.current(msg);
+                    patchActive((prev) => [...prev, { kind: "status", text: msg }]);
+                  }
+                });
+              })
+              .catch(() => undefined);
+          }
+        }
       }),
       window.wanwu.acp.onError((t) =>
         patchActive((prev) => [...prev, { kind: "error", text: t }]),
@@ -445,8 +686,9 @@ export function AgentStudio(props: {
       window.wanwu.acp.onSession((info) => {
         const sid = info.sessionId;
         if (!sid) return;
-        setChats((prev) =>
-          prev.map((c) => {
+        setChats((prev) => {
+          if (prev.some((c) => c.acpSessionId === sid)) return prev;
+          return prev.map((c) => {
             if (c.localId !== activeLocalIdRef.current || c.acpSessionId) return c;
             return {
               ...c,
@@ -459,11 +701,27 @@ export function AgentStudio(props: {
                 },
               ],
             };
-          }),
-        );
+          });
+        });
       }),
       window.wanwu.acp.onWorkflow((state) => {
         setWorkflowState(state as WorkflowState);
+      }),
+      window.wanwu.acp.onSteps((steps) => {
+        setLiveSteps(steps);
+      }),
+      window.wanwu.acp.onFocus((focus) => {
+        setLiveFocus(focus);
+      }),
+      window.wanwu.acp.onArtifact((art) => {
+        if (art.kind === "plan" && art.requestFeedback) {
+          setPlanDraft(art.content);
+        }
+        onStatusRef.current(`已生成 Artifact · ${art.title}`);
+      }),
+      window.wanwu.acp.onAskUser((req) => {
+        setAskQueue((prev) => (prev.some((x) => x.id === req.id) ? prev : [...prev, req]));
+        onStatusRef.current("Agent 需要你确认选项");
       }),
     ];
     return () => offs.forEach((off) => off());
@@ -473,10 +731,9 @@ export function AgentStudio(props: {
     if (busy || localId === activeLocalId) return;
     const target = chats.find((c) => c.localId === localId);
     if (!target) return;
+    activeLocalIdRef.current = localId;
     setActiveLocalId(localId);
-    setTodos([]);
-    setDebugWaiting(false);
-    setWorkflowState(null);
+    resetSessionTransientState();
     try {
       if (target.acpSessionId && !target.hydrated) {
         const loaded = await window.wanwu.acp.loadSession(target.acpSessionId);
@@ -515,10 +772,10 @@ export function AgentStudio(props: {
       await window.wanwu.acp.deleteSession(target.acpSessionId).catch(() => undefined);
     }
     const rest = current.filter((c) => c.localId !== localId);
-    setTodos([]);
-    setDebugWaiting(false);
     if (rest.length === 0) {
       const id = newLocalId();
+      activeLocalIdRef.current = id;
+      resetSessionTransientState();
       setChats([{ localId: id, title: "会话 1", hydrated: true, log: emptyWelcome() }]);
       setActiveLocalId(id);
       props.onStatus("已关闭会话");
@@ -530,6 +787,8 @@ export function AgentStudio(props: {
       return;
     }
     const next = rest[0]!;
+    activeLocalIdRef.current = next.localId;
+    resetSessionTransientState();
     setActiveLocalId(next.localId);
     try {
       if (next.acpSessionId && !next.hydrated) {
@@ -559,52 +818,57 @@ export function AgentStudio(props: {
   }
 
   async function createChat(): Promise<void> {
-    if (!props.enabled || busy) return;
+    if (!props.enabled || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
-      if (!props.workspaceRoot) {
-        const root = await ensureDesktopWorkspace("会话");
-        if (!root) return;
-      }
-      await window.wanwu.acp.ensure();
-      const { sessionId } = await window.wanwu.acp.newChat();
+      // Every new chat starts cleanly with a fresh workspace (detached from the previous
+      // workspace; the first prompt automatically creates a brand-new desktop folder or SR#<ticket>).
+      workspaceClearedRef.current = true;
+      await window.wanwu.workspace.clear();
       const localId = newLocalId();
-      const title = `会话 ${chats.length + 1}`;
-      setChats((prev) => [
-        ...prev,
+      prevRootRef.current = null;
+      autoCreatedRootRef.current = null;
+      renamedRootRef.current = null;
+      activeLocalIdRef.current = localId;
+      queueRef.current = [];
+      setQueued(0);
+      resetSessionTransientState();
+      setChats([
         {
           localId,
-          title,
-          acpSessionId: sessionId,
+          title: "会话 1",
           hydrated: true,
           log: [
             {
               kind: "status",
-              text: `新会话已创建 · ${sessionId ?? "?"}`,
+              text: "已开启独立新会话并重置工作区 · 发送首条消息时将自动创建新工作区（识别到工单号将自动命名为 SR#<工单号>）",
             },
           ],
         },
       ]);
       setActiveLocalId(localId);
-      setDebugWaiting(false);
-      setWorkflowState(null);
-      props.onStatus(`新会话 · ${title}`);
+      props.onStatus("新会话已就绪 · 发送消息时将自动创建新工作区");
+      requestAnimationFrame(() => inputRef.current?.focus());
     } catch (err) {
+      workspaceClearedRef.current = false;
       props.onStatus(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function ensureDesktopWorkspace(prompt: string): Promise<string | null> {
-    if (props.workspaceRoot) return props.workspaceRoot;
     try {
       const ensured = await window.wanwu.workspace.ensureDesktop(prompt);
+      workspaceClearedRef.current = false;
       if (ensured.created) {
+        autoCreatedRootRef.current = ensured.root;
         const name = ensured.root.split(/[\\/]/).filter(Boolean).pop() ?? ensured.root;
         patchActive((prev) => [
           ...prev,
-          { kind: "status", text: `未选工作区 · 已在桌面创建 ${name}，后续文件写在这里` },
+          { kind: "status", text: `已为新会话创建桌面工作区 ${name}，后续文件写在这里` },
         ]);
         props.onStatus(`桌面工作区 · ${ensured.root}`);
       }
@@ -618,73 +882,161 @@ export function AgentStudio(props: {
   }
 
   async function attachFiles(incoming: File[]): Promise<void> {
-    if (!props.workspaceRoot) {
-      const root = await ensureDesktopWorkspace("附图");
-      if (!root) return;
-    }
+    if (!incoming.length) return;
+    let added = 0;
     for (const file of incoming) {
-      if (!file.type.startsWith("image/")) continue;
-      const dataBase64 = await fileToBase64(file);
+      const displayName = file.name && file.name.trim() ? file.name : `paste-${Date.now()}`;
+      const hostPath = window.wanwu.media.getPathForFile(file);
       try {
-        const saved = await window.wanwu.media.saveImage({
-          name: file.name,
-          mime: file.type,
-          dataBase64,
-        });
-        const preview = URL.createObjectURL(file);
-        setImages((prev) => [
-          ...prev,
-          { id: `${Date.now()}-${file.name}`, name: file.name, path: saved, preview },
-        ]);
+        const staged = hostPath
+          ? await window.wanwu.media.saveFile({
+              name: displayName,
+              mime: file.type || undefined,
+              sourcePath: hostPath,
+            })
+          : await window.wanwu.media.saveFile({
+              name: displayName,
+              mime: file.type || undefined,
+              dataBase64: await fileToBase64(file),
+            });
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${staged.name}`;
+        if (staged.kind === "image") {
+          setImages((prev) => [
+            ...prev,
+            { id, name: staged.name, path: staged.path, preview: staged.preview },
+          ]);
+        } else {
+          setAttachedFiles((prev) => [
+            ...prev,
+            { id, name: staged.name, path: staged.path, sizeBytes: staged.sizeBytes, ext: staged.ext },
+          ]);
+        }
+        added += 1;
       } catch (err) {
         props.onStatus(err instanceof Error ? err.message : String(err));
       }
     }
+    if (added > 0) {
+      props.onStatus(`已附加 ${added} 个文件`);
+    }
   }
 
-  async function pickImages(): Promise<void> {
+  async function pickFiles(): Promise<void> {
     try {
-      const paths = await window.wanwu.media.pickImages();
-      setImages((prev) => [
-        ...prev,
-        ...paths.map((path) => ({
-          id: `${Date.now()}-${path}`,
-          name: path.split(/[\\/]/).pop() ?? path,
-          path,
-        })),
-      ]);
+      const stagedList = await window.wanwu.media.pickFiles();
+      if (!stagedList.length) return;
+      const nextImages: PendingImage[] = [];
+      const nextFiles: PendingFile[] = [];
+      for (const item of stagedList) {
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${item.name}`;
+        if (item.kind === "image") {
+          nextImages.push({ id, name: item.name, path: item.path, preview: item.preview });
+        } else {
+          nextFiles.push({ id, name: item.name, path: item.path, sizeBytes: item.sizeBytes, ext: item.ext });
+        }
+      }
+      if (nextImages.length) setImages((prev) => [...prev, ...nextImages]);
+      if (nextFiles.length) setAttachedFiles((prev) => [...prev, ...nextFiles]);
+      props.onStatus(`已附加 ${stagedList.length} 个文件`);
     } catch (err) {
       props.onStatus(err instanceof Error ? err.message : String(err));
     }
   }
 
+  function openAttachedFile(filePath: string): void {
+    const isAbs = /^[a-zA-Z]:[\\/]|^\/|^\\\\/.test(filePath);
+    if (!isAbs && props.onOpenFile) {
+      props.onOpenFile(filePath);
+      return;
+    }
+    void window.wanwu.media.openFile(filePath).then((res) => {
+      if (!res.ok && res.error) props.onStatus(`无法打开文件：${res.error}`);
+    });
+  }
+
   async function send(override?: {
     prompt: string;
     images: PendingImage[];
+    files?: PendingFile[];
     mode?: WanwuMode;
     userLabel?: string;
+    fromQueue?: boolean;
   }): Promise<void> {
     const prompt = override?.prompt ?? text.trim();
     const pending = override?.images ?? images;
+    const pendingFiles = override?.files ?? attachedFiles;
     const sendMode = override?.mode ?? props.mode;
-    if ((!prompt && pending.length === 0) || !props.enabled) return;
-    if (!props.workspaceRoot) {
-      const root = await ensureDesktopWorkspace(prompt || "task");
+    if ((!prompt && pending.length === 0 && pendingFiles.length === 0) || !props.enabled) return;
+
+    if (!override) {
+      const slash = parseSlashSubmission(prompt);
+      if (slash) {
+        setText("");
+        setSlashOpen(false);
+        if (slash.cmd.action === "compact") {
+          await runCompact();
+          return;
+        }
+        if (slash.cmd.action === "clear") {
+          await createChat();
+          return;
+        }
+        if (slash.cmd.action === "undo") {
+          await undoLast();
+          return;
+        }
+        if (slash.cmd.action === "prompt" && slash.cmd.promptTemplate) {
+          const nextMode = slash.cmd.mode ?? props.mode;
+          if (slash.cmd.mode) props.onMode?.(slash.cmd.mode);
+          const sendImgs = pending.slice();
+          const sendFiles = pendingFiles.slice();
+          setImages([]);
+          setAttachedFiles([]);
+          await send({
+            prompt: slash.cmd.promptTemplate(slash.arg),
+            images: sendImgs,
+            files: sendFiles,
+            mode: nextMode,
+            userLabel: prompt,
+          });
+          return;
+        }
+      }
+    }
+
+    if (!props.workspaceRoot || workspaceClearedRef.current) {
+      const fallbackName = prompt || pendingFiles[0]?.name || pending[0]?.name || "task";
+      const root = await ensureDesktopWorkspace(fallbackName);
       if (!root) return;
     }
-    if (busyRef.current && !override) {
-      queueRef.current.push({ prompt, images: pending });
+    if (busyRef.current && !override?.fromQueue) {
+      queueRef.current.push({
+        prompt,
+        images: pending,
+        files: pendingFiles,
+        mode: override?.mode,
+        userLabel: override?.userLabel,
+        fromQueue: true,
+      });
       setQueued(queueRef.current.length);
-      setText("");
-      setImages([]);
+      if (!override) {
+        setText("");
+        setImages([]);
+        setAttachedFiles([]);
+      }
+      const queuedLabel =
+        override?.userLabel ?? (prompt || (pending.length || pendingFiles.length ? "" : "（附件）"));
       patchActive((prev) => [
         ...prev,
         {
           kind: "user",
-          text:
-            (prompt || "（附图）") +
-            (pending.length ? `\n[已附加 ${pending.length} 张图片]` : "") +
-            "\n（已排队）",
+          text: `${queuedLabel}\n（已排队）`,
+          images: pending.length
+            ? pending.map((i) => ({ name: i.name, path: i.path, preview: i.preview }))
+            : undefined,
+          files: pendingFiles.length
+            ? pendingFiles.map((f) => ({ name: f.name, path: f.path, sizeBytes: f.sizeBytes, ext: f.ext }))
+            : undefined,
         },
       ]);
       props.onStatus(`已排队 · ${queueRef.current.length} 条（当前回合结束后发送）`);
@@ -695,12 +1047,19 @@ export function AgentStudio(props: {
     if (!override) {
       setText("");
       setImages([]);
+      setAttachedFiles([]);
     }
-    if (!override || override.userLabel) {
-      const shown =
-        override?.userLabel ??
-        ((prompt || "（附图）") + (pending.length ? `\n[已附加 ${pending.length} 张图片]` : ""));
-      const titleFromPrompt = (override?.userLabel ?? (prompt || pending[0]?.name || "附图")).slice(0, 24);
+    if (!override?.fromQueue && (!override || override.userLabel)) {
+      const shown = override?.userLabel ?? (prompt || (pending.length || pendingFiles.length ? "" : "（附件）"));
+      const attachedImgs = pending.length
+        ? pending.map((i) => ({ name: i.name, path: i.path, preview: i.preview }))
+        : undefined;
+      const attachedFileRows = pendingFiles.length
+        ? pendingFiles.map((f) => ({ name: f.name, path: f.path, sizeBytes: f.sizeBytes, ext: f.ext }))
+        : undefined;
+      const titleFromPrompt = (
+        override?.userLabel ?? (prompt || pendingFiles[0]?.name || pending[0]?.name || "附件")
+      ).slice(0, 24);
       setChats((prev) =>
         prev.map((c) =>
           c.localId === activeLocalIdRef.current
@@ -709,7 +1068,10 @@ export function AgentStudio(props: {
                 title: c.title.startsWith("会话") && c.log.filter((l) => l.kind === "user").length === 0
                   ? titleFromPrompt
                   : c.title,
-                log: [...c.log, { kind: "user", text: shown }],
+                log: [
+                  ...c.log,
+                  { kind: "user", text: shown, images: attachedImgs, files: attachedFileRows },
+                ],
               }
             : c,
         ),
@@ -717,11 +1079,12 @@ export function AgentStudio(props: {
     }
     try {
       props.onStatus("连接 ACP…");
-      const resumeId = chatsRef.current.find((c) => c.localId === activeLocalIdRef.current)?.acpSessionId;
+      const targetLocalId = activeLocalIdRef.current;
+      const resumeId = chatsRef.current.find((c) => c.localId === targetLocalId)?.acpSessionId;
       const { sessionId, cwd } = await window.wanwu.acp.ensure(resumeId);
       setChats((prev) =>
         prev.map((c) =>
-          c.localId === activeLocalIdRef.current
+          c.localId === targetLocalId
             ? { ...c, acpSessionId: sessionId ?? c.acpSessionId }
             : c,
         ),
@@ -762,24 +1125,53 @@ export function AgentStudio(props: {
         cursor: props.cursor,
         diagnostics: diagnosticsForActiveFile(props.diagnosticsSummary, props.activePath),
       });
-      const result = await window.wanwu.acp.prompt(`${prefix}${ctx}${prompt || "请查看附图。"}`, {
-        diagnostics: props.diagnosticsSummary,
-        terminal: props.terminalSummary,
-        images: pending.length ? pending.map((img) => img.path) : undefined,
-      });
+      const fallbackPrompt =
+        pending.length && pendingFiles.length
+          ? "请查看附图并分析我附加的文件。"
+          : pendingFiles.length
+            ? "请读取并分析我附加的文件。"
+            : "请查看附图。";
+      const result = await window.wanwu.acp.prompt(
+        `${prefix}${ctx}${prompt || fallbackPrompt}`,
+        {
+          diagnostics: props.diagnosticsSummary,
+          terminal: props.terminalSummary,
+          images: pending.length ? pending.map((img) => img.path) : undefined,
+          files: pendingFiles.length ? pendingFiles.map((f) => f.path) : undefined,
+        },
+        sessionId,
+      );
+      if (result?.sessionId && result.sessionId !== sessionId) {
+        setChats((prev) =>
+          prev.map((c) =>
+            c.localId === targetLocalId ? { ...c, acpSessionId: result.sessionId } : c,
+          ),
+        );
+      }
       pending.forEach((img) => {
-        if (img.preview) URL.revokeObjectURL(img.preview);
+        if (img.preview?.startsWith("blob:")) URL.revokeObjectURL(img.preview);
       });
       const usage = result?.usage;
+      const cachePart =
+        usage?.cacheReadTokens && usage.inputTokens
+          ? ` (缓存 ${Math.min(100, Math.round((usage.cacheReadTokens / Math.max(1, usage.inputTokens + usage.cacheReadTokens)) * 100))}%)`
+          : "";
       const tokens =
         usage && (usage.inputTokens !== undefined || usage.outputTokens !== undefined)
-          ? ` · in ${usage.inputTokens ?? 0} / out ${usage.outputTokens ?? 0}`
+          ? ` · in ${usage.inputTokens ?? 0}${cachePart} / out ${usage.outputTokens ?? 0}`
           : "";
       const ckpt = result?.checkpointId ? ` · ckpt ${result.checkpointId}` : "";
       if (result?.checkpointId) setLastCkpt(result.checkpointId);
-      if (usage) setLastUsage({ in: usage.inputTokens, out: usage.outputTokens });
-      const pics = pending.length ? ` · 已发送 ${pending.length} 张图` : "";
-      props.onStatus(`回合完成${tokens}${ckpt}${pics}`);
+      if (usage) {
+        setLastUsage({
+          in: usage.inputTokens,
+          out: usage.outputTokens,
+          cacheRead: usage.cacheReadTokens,
+        });
+      }
+      const attCount = pending.length + pendingFiles.length;
+      const attPart = attCount ? ` · 已发送 ${attCount} 个附件` : "";
+      props.onStatus(`回合完成${tokens}${ckpt}${attPart}`);
       if (sendMode === "plan") {
         setChats((prev) => {
           const c = prev.find((x) => x.localId === activeLocalIdRef.current);
@@ -794,7 +1186,10 @@ export function AgentStudio(props: {
         patchActive((prev) => [...prev, { kind: "status", text: "已停止生成" }]);
         props.onStatus("已停止");
       } else {
-        if (!override) setImages(pending);
+        if (!override) {
+          setImages(pending);
+          setAttachedFiles(pendingFiles);
+        }
         patchActive((prev) => [...prev, { kind: "error", text: message }]);
         props.onStatus(`错误 · ${message}`);
       }
@@ -831,7 +1226,20 @@ export function AgentStudio(props: {
       });
     };
     window.addEventListener("wanwu-promote-agent", onPromote);
-    return () => window.removeEventListener("wanwu-promote-agent", onPromote);
+    const onBrowserPrompt = (e: Event): void => {
+      const d = (e as CustomEvent<{ prompt?: string; userLabel?: string }>).detail ?? {};
+      if (!d.prompt) return;
+      void sendRef.current({
+        prompt: d.prompt,
+        images: [],
+        userLabel: d.userLabel ?? d.prompt,
+      });
+    };
+    window.addEventListener("wanwu-browser-prompt", onBrowserPrompt);
+    return () => {
+      window.removeEventListener("wanwu-promote-agent", onPromote);
+      window.removeEventListener("wanwu-browser-prompt", onBrowserPrompt);
+    };
   }, [props.onMode]);
 
   async function stop(): Promise<void> {
@@ -948,6 +1356,86 @@ export function AgentStudio(props: {
     }
   }
 
+  async function runCompact(): Promise<void> {
+    if (!props.enabled || busyRef.current || compacting) return;
+    setCompacting(true);
+    try {
+      const targetId = chatsRef.current.find((c) => c.localId === activeLocalIdRef.current)?.acpSessionId;
+      if (!targetId) {
+        props.onStatus("当前尚无历史上下文可压缩");
+        return;
+      }
+      props.onStatus("正在压缩会话上下文…");
+      const res = await window.wanwu.acp.compact(targetId);
+      if (!res.compacted) {
+        const msg = "当前上下文较短，无需压缩";
+        props.onStatus(msg);
+        patchActive((prev) => [...prev, { kind: "status", text: `🗜 ${msg}` }]);
+        return;
+      }
+      const saved = Math.max(0, res.beforeTokens - res.afterTokens);
+      const summary = `🗜 已压缩上下文：~${res.beforeTokens} → ~${res.afterTokens} tokens（节省 ~${saved} tokens，折叠 ${res.droppedCount} 条消息 / ${res.maskedToolOutputs} 条工具输出）`;
+      setLastUsage((prev) => (prev ? { ...prev, in: res.afterTokens } : { in: res.afterTokens }));
+      props.onStatus(summary);
+      patchActive((prev) => [...prev, { kind: "status", text: summary }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      props.onStatus(`压缩失败：${msg}`);
+      patchActive((prev) => [...prev, { kind: "error", text: `压缩上下文失败：${msg}` }]);
+    } finally {
+      setCompacting(false);
+    }
+  }
+
+  function applySlashPick(cmd: SlashCommandDef): void {
+    setSlashOpen(false);
+    setActiveSlashIdx(0);
+    if (cmd.action === "compact" || cmd.action === "clear" || cmd.action === "undo") {
+      setText("");
+      if (cmd.action === "compact") void runCompact();
+      else if (cmd.action === "clear") void createChat();
+      else void undoLast();
+      return;
+    }
+    const next = `/${cmd.name} `;
+    setText(next);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.length, next.length);
+      setCursor(next.length);
+    });
+  }
+
+  function proceedWithArtifact(art: ArtifactPayload): void {
+    props.onMode?.("agent");
+    void send({
+      prompt: `请按已批准的计划 Artifact「${art.title}」（${art.path}）开始实施，严格遵循计划步骤并在完成后执行验证。\n\n## 已批准计划\n${art.content}`,
+      images: [],
+      mode: "agent",
+      userLabel: `批准并执行：${art.title}`,
+    });
+  }
+
+  function handleAskUserSubmit(id: number, reply: AskUserReplyPayload): void {
+    void window.wanwu.acp.respondAskUser(id, reply);
+    setAskQueue((prev) => prev.filter((item) => item.id !== id));
+    if (reply.cancelled) {
+      patchActive((prev) => [...prev, { kind: "status", text: "已跳过交互提问，由 Agent 按推荐默认继续" }]);
+      props.onStatus("已跳过提问");
+    } else {
+      const summary = reply.answers
+        .map((a) => [...a.selected, ...(a.customText ? [a.customText] : [])].join(" / "))
+        .filter(Boolean)
+        .join("；");
+      if (summary) {
+        patchActive((prev) => [...prev, { kind: "status", text: `已回复确认：${summary}` }]);
+      }
+      props.onStatus("已提交确认回答");
+    }
+  }
+
   async function undoLast(): Promise<void> {
     try {
       const r = await window.wanwu.ckpt.restore(lastCkpt ?? undefined);
@@ -1046,13 +1534,36 @@ export function AgentStudio(props: {
           新建会话
         </button>
       </div>
-      <div className="agent-log">
+      <div
+        className="agent-log"
+        ref={logRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          setStickToBottom(nearBottom);
+        }}
+      >
+        <LiveProgressBar focus={liveFocus} steps={liveSteps} busy={busy} />
         <WorkflowRail state={workflowState} />
         {todos.length ? (
           <div className="todo-panel" aria-label="任务清单">
-            <div className="todo-head">
-              任务 {todos.filter((t) => t.status === "completed").length}/{todos.length}
-            </div>
+            {(() => {
+              const done = todos.filter((t) => t.status === "completed").length;
+              const pct = Math.round((done / Math.max(1, todos.length)) * 100);
+              return (
+                <>
+                  <div className="todo-head">
+                    <span>
+                      任务 {done}/{todos.length}
+                    </span>
+                    <span className="todo-pct">{pct}%</span>
+                  </div>
+                  <div className="todo-progress" aria-hidden>
+                    <span style={{ width: `${pct}%` }} />
+                  </div>
+                </>
+              );
+            })()}
             <ul>
               {todos.map((t, i) => (
                 <li key={`${t.content}-${i}`} className={`todo-item ${t.status}`}>
@@ -1093,6 +1604,26 @@ export function AgentStudio(props: {
           const item = group.item;
           const i = group.index;
           if (item.kind === "tool") {
+            const mailDraft = item.title === "DraftEmail" ? parseMailDraft(item.detail) : null;
+            if (mailDraft) {
+              return <MailDraftCard key={item.id ?? i} draft={mailDraft} onStatus={props.onStatus} />;
+            }
+            const artifact = item.title === "CreateArtifact" ? parseArtifactFromToolDetail(item.detail) : null;
+            if (artifact) {
+              return (
+                <ArtifactCard
+                  key={item.id ?? i}
+                  artifact={artifact}
+                  onOpenModal={setActiveArtifact}
+                  onProceed={proceedWithArtifact}
+                  onOpenFile={props.onOpenFile}
+                  disabled={!props.enabled || busy}
+                />
+              );
+            }
+            if (item.title === "UpdateSteps" || item.title === "UpdateFocus") {
+              return null;
+            }
             return <ToolChip key={item.id ?? i} item={item} onOpenFile={props.onOpenFile} />;
           }
           if (item.kind === "status") {
@@ -1121,6 +1652,51 @@ export function AgentStudio(props: {
               </div>
             );
           }
+          if (item.kind === "user") {
+            return (
+              <div key={i} className="card user">
+                {item.text ? <div className="user-msg-text">{item.text}</div> : null}
+                {item.files?.length ? (
+                  <div className="user-file-row" aria-label="附带文件">
+                    {item.files.map((f, idx) => (
+                      <button
+                        key={`${f.path}-${idx}`}
+                        type="button"
+                        className="user-file-chip"
+                        title={`点击打开文件 · ${f.path}`}
+                        onClick={() => openAttachedFile(f.path)}
+                      >
+                        <span className="attach-file-badge">{fileBadgeLabel(f.ext, f.name)}</span>
+                        <span className="attach-name">{f.name}</span>
+                        {f.sizeBytes ? (
+                          <span className="attach-file-size">{formatFileSize(f.sizeBytes)}</span>
+                        ) : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {item.images?.length ? (
+                  <div className="user-img-grid" aria-label="附带图片">
+                    {item.images.map((img, idx) => (
+                      <button
+                        key={`${img.path}-${idx}`}
+                        type="button"
+                        className="user-img-card"
+                        title={`点击查看大图 · ${img.name}`}
+                        onClick={() => void openImagePreview(img)}
+                      >
+                        {img.preview ? (
+                          <img src={img.preview} alt={img.name} className="user-img-thumb" />
+                        ) : (
+                          <span className="user-img-placeholder">🖼 {img.name}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            );
+          }
           return (
             <div key={i} className={`card ${item.kind}`}>
               {item.text}
@@ -1128,19 +1704,70 @@ export function AgentStudio(props: {
           );
           });
         })()}
+        {!stickToBottom ? (
+          <button
+            type="button"
+            className="scroll-bottom-btn"
+            onClick={() => {
+              setStickToBottom(true);
+              if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+            }}
+          >
+            ↓ 回到最新
+          </button>
+        ) : null}
       </div>
+      {askQueue.length > 0 ? (
+        <AskUserCard
+          request={askQueue[0]!}
+          queueCount={askQueue.length}
+          onSubmit={handleAskUserSubmit}
+        />
+      ) : null}
       <div
-        className="composer"
+        className={`composer${dragOver ? " drag-over" : ""}`}
         onDragOver={(e) => {
           if (!props.enabled) return;
           e.preventDefault();
+          if (!dragOver) setDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setDragOver(false);
         }}
         onDrop={(e) => {
           if (!props.enabled) return;
           e.preventDefault();
+          setDragOver(false);
           void attachFiles(Array.from(e.dataTransfer.files));
         }}
       >
+        {dragOver ? (
+          <div className="composer-drop-hint" aria-live="polite">
+            📎 松开鼠标以附加文件或图片（支持日志 / PDF / Word / Excel / ZIP / 代码 / 截图）
+          </div>
+        ) : null}
+        {slashMatches.length > 0 ? (
+          <ul className="mention-menu slash-menu" role="listbox" aria-label="/ 快捷命令">
+            {slashMatches.map((c, i) => (
+              <li key={c.name}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={i === activeSlashIdx}
+                  className={`mention-item${i === activeSlashIdx ? " active" : ""}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashPick(c);
+                  }}
+                >
+                  <span className="slash-cmd-name">{c.label}</span>
+                  <span className="mention-hint">{c.description}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         {suggestions.length > 0 ? (
           <ul className="mention-menu" role="listbox" aria-label="@ 上下文补全">
             {suggestions.map((s, i) => (
@@ -1367,19 +1994,57 @@ export function AgentStudio(props: {
             </button>
           </div>
         ) : null}
-        {images.length ? (
-          <div className="attach-row" aria-label="待发送图片">
+        {images.length || attachedFiles.length ? (
+          <div className="attach-row" aria-label="待发送附件">
+            {attachedFiles.map((f) => (
+              <span key={f.id} className="attach-chip attach-file-chip">
+                <button
+                  type="button"
+                  className="attach-preview-btn"
+                  title={`点击打开文件 · ${f.path}`}
+                  onClick={() => openAttachedFile(f.path)}
+                >
+                  <span className="attach-file-badge">{fileBadgeLabel(f.ext, f.name)}</span>
+                  <span className="attach-name">{f.name}</span>
+                  {f.sizeBytes ? (
+                    <span className="attach-file-size">{formatFileSize(f.sizeBytes)}</span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="attach-remove"
+                  aria-label={`移除 ${f.name}`}
+                  disabled={!props.enabled}
+                  onClick={() => setAttachedFiles((prev) => prev.filter((x) => x.id !== f.id))}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
             {images.map((img) => (
               <span key={img.id} className="attach-chip">
-                {img.preview ? <img src={img.preview} alt="" className="attach-thumb" /> : null}
-                <span className="attach-name">{img.name}</span>
+                <button
+                  type="button"
+                  className="attach-preview-btn"
+                  title={`点击查看大图 · ${img.name}`}
+                  onClick={() => void openImagePreview(img)}
+                >
+                  {img.preview ? (
+                    <img src={img.preview} alt={img.name} className="attach-thumb" />
+                  ) : (
+                    <span className="attach-thumb attach-thumb-fallback" aria-hidden>
+                      图
+                    </span>
+                  )}
+                  <span className="attach-name">{img.name}</span>
+                </button>
                 <button
                   type="button"
                   className="attach-remove"
                   aria-label={`移除 ${img.name}`}
                   disabled={!props.enabled}
                   onClick={() => {
-                    if (img.preview) URL.revokeObjectURL(img.preview);
+                    if (img.preview?.startsWith("blob:")) URL.revokeObjectURL(img.preview);
                     setImages((prev) => prev.filter((x) => x.id !== img.id));
                   }}
                 >
@@ -1389,6 +2054,22 @@ export function AgentStudio(props: {
             ))}
           </div>
         ) : null}
+        <VoiceInputBar
+          phase={voice.phase}
+          activeEngine={voice.activeEngine}
+          elapsedSec={voice.elapsedSec}
+          levels={voice.levels}
+          partialText={voice.partialText}
+          confirmedText={voice.confirmedText}
+          notice={voice.notice}
+          isWindows={voice.isWindows}
+          onStop={() => void voice.stop()}
+          onCancel={() => void voice.cancel()}
+          onDismissNotice={voice.dismissNotice}
+          onTriggerSystemDictation={() => void voice.triggerSystemDictation()}
+          onOpenPrivacySettings={voice.openPrivacySettings}
+          onOpenSettings={props.onOpenSettings}
+        />
         <textarea
           ref={inputRef}
           value={text}
@@ -1406,25 +2087,53 @@ export function AgentStudio(props: {
                     ? "提问… 只读代码库，不会改文件"
                     : props.mode === "debug"
                       ? "描述要复现的 bug… Agent 会先假设并插桩，等你复现后再改"
-                      : "描述你的意图… 输入 @ 引用文件 / 选区 / 代码库，可粘贴或拖入图片"
+                      : "描述你的意图… 输入 @ 引用项目文件，支持点击「附加文件」、拖拽或粘贴文件/图片"
           }
           onChange={(e) => {
             setText(e.target.value);
             setCursor(e.target.selectionStart);
             setActiveSug(0);
             setMentionOpen(true);
+            setActiveSlashIdx(0);
+            setSlashOpen(true);
           }}
           onClick={(e) => setCursor(e.currentTarget.selectionStart)}
           onKeyUp={(e) => setCursor(e.currentTarget.selectionStart)}
           onPaste={(e) => {
-            const pasted = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-              f.type.startsWith("image/"),
-            );
+            const fromFiles = Array.from(e.clipboardData?.files ?? []);
+            const fromItems = Array.from(e.clipboardData?.items ?? [])
+              .filter((it) => it.kind === "file")
+              .map((it) => it.getAsFile())
+              .filter((f): f is File => Boolean(f));
+            const pasted = fromFiles.length ? fromFiles : fromItems;
             if (!pasted.length) return;
             e.preventDefault();
             void attachFiles(pasted);
           }}
           onKeyDown={(e) => {
+            if (slashMatches.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveSlashIdx((i) => (i + 1) % slashMatches.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveSlashIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.metaKey && !e.ctrlKey)) {
+                e.preventDefault();
+                const pick = slashMatches[activeSlashIdx] ?? slashMatches[0];
+                if (pick) applySlashPick(pick);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setSlashOpen(false);
+                return;
+              }
+            }
             if (suggestions.length > 0) {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
@@ -1455,41 +2164,60 @@ export function AgentStudio(props: {
           }}
         />
         <div className="composer-row">
-          <span
-            className="context-meter"
-            title="按当前对话、规则、记忆和编辑器上下文估算。模型返回用量后，取两者中较大的值"
-          >
-            {(() => {
-              const textBody = active.log
-                .map((item) => (item.kind === "tool" ? `${item.title}\n${item.detail ?? ""}` : item.text))
-                .join("\n");
-              const editorCtx = buildEditorContext({
-                activePath: props.activePath,
-                openTabs: props.openTabs,
-                recentFiles: props.recentFiles,
-                selection: includeSelection ? props.selection : null,
-                cursor: props.cursor,
-                diagnostics: diagnosticsForActiveFile(props.diagnosticsSummary, props.activePath),
-              });
-              const skillBodies = fileSkills
-                .filter((skill) => attachedSkillIds.includes(skill.id))
-                .map((skill) => skill.body ?? "")
-                .join("\n");
-              const tokens = contextEstimate(
-                [modePrefix(props.mode), textBody, editorCtx, text, skillBodies, libraryText],
-                lastUsage?.in ?? 0,
-              );
-              const pct = contextPercent(tokens, contextWindowFor(props.modelLabel ?? ""));
-              return (
-                <>
+          {(() => {
+            const textBody = active.log
+              .map((item) => (item.kind === "tool" ? `${item.title}\n${item.detail ?? ""}` : item.text))
+              .join("\n");
+            const editorCtx = buildEditorContext({
+              activePath: props.activePath,
+              openTabs: props.openTabs,
+              recentFiles: props.recentFiles,
+              selection: includeSelection ? props.selection : null,
+              cursor: props.cursor,
+              diagnostics: diagnosticsForActiveFile(props.diagnosticsSummary, props.activePath),
+            });
+            const skillBodies = fileSkills
+              .filter((skill) => attachedSkillIds.includes(skill.id))
+              .map((skill) => skill.body ?? "")
+              .join("\n");
+            const tokens = contextEstimate(
+              [modePrefix(props.mode), textBody, editorCtx, text, skillBodies, libraryText],
+              lastUsage?.in ?? 0,
+            );
+            const winSize = contextWindowFor(props.modelLabel ?? "");
+            const pct = contextPercent(tokens, winSize);
+            const tone = pct >= 90 ? " danger" : pct >= 75 ? " warn" : "";
+            const breakdownTip = [
+              `上下文估算：~${tokens.toLocaleString()} / ${winSize.toLocaleString()} tokens (${pct}%)`,
+              lastUsage?.in !== undefined ? `最近输入：${lastUsage.in.toLocaleString()} tokens` : "",
+              lastUsage?.cacheRead ? `缓存命中：${lastUsage.cacheRead.toLocaleString()} tokens` : "",
+              lastUsage?.out !== undefined ? `最近输出：${lastUsage.out.toLocaleString()} tokens` : "",
+              "提示：输入 /compact 或点击右侧「压缩」按钮可立即压缩历史上下文",
+            ]
+              .filter(Boolean)
+              .join("\n");
+            return (
+              <span className="context-meter-group">
+                <span className={`context-meter${tone}`} title={breakdownTip}>
                   <span className="context-bar" aria-hidden>
                     <span style={{ width: `${pct}%` }} />
                   </span>
                   上下文 {pct}%
-                </>
-              );
-            })()}
-          </span>
+                </span>
+                {active.acpSessionId && !busy && (pct >= 35 || active.log.length > 10) ? (
+                  <button
+                    type="button"
+                    className="context-compact-btn"
+                    disabled={compacting}
+                    title="执行 /compact 压缩早期对话与工具输出，释放上下文窗口"
+                    onClick={() => void runCompact()}
+                  >
+                    {compacting ? "压缩中…" : "压缩"}
+                  </button>
+                ) : null}
+              </span>
+            );
+          })()}
           <span style={{ color: "var(--ww-muted)", fontSize: 12 }}>
             <span className="model-menu-wrap">
               <button
@@ -1544,12 +2272,37 @@ export function AgentStudio(props: {
               ) : null}
             </span>
             {` · ${props.mode}`}
-            {lastUsage ? ` · in ${lastUsage.in ?? 0}/out ${lastUsage.out ?? 0}` : ""}
+            {lastUsage
+              ? ` · in ${lastUsage.in ?? 0}${
+                  lastUsage.cacheRead
+                    ? ` (缓存 ${Math.min(100, Math.round((lastUsage.cacheRead / Math.max(1, (lastUsage.in ?? 0) + lastUsage.cacheRead)) * 100))}%)`
+                    : ""
+                }/out ${lastUsage.out ?? 0}`
+              : ""}
             {queued ? ` · 队列 ${queued}` : ""}
             {lastCkpt ? ` · ckpt` : ""}
-            {" · @ 引用 · Ctrl/Cmd+Enter"}
+            {" · / 命令 · @ 引用 · Alt+V 语音 · Ctrl/Cmd+Enter"}
           </span>
           <div className="composer-actions">
+            {!busy && lastCkpt && props.mode === "agent" ? (
+              <button
+                type="button"
+                className="btn verify-quick"
+                disabled={!props.enabled}
+                onClick={() => {
+                  props.onMode?.("verify");
+                  void send({
+                    prompt: "请运行隔离 Verify（typecheck / test / lint）并对本轮变更做独立评审。",
+                    images: [],
+                    mode: "verify",
+                    userLabel: "运行 Verify 验收",
+                  });
+                }}
+                title="切换到 Verify 模式并执行隔离验收（typecheck → test → lint → 独立评审）"
+              >
+                验收
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn"
@@ -1573,11 +2326,37 @@ export function AgentStudio(props: {
             </button>
             <button
               type="button"
+              className={`btn voice-btn${voice.phase !== "idle" ? " active" : ""}`}
+              disabled={!props.enabled || voice.phase === "transcribing"}
+              onClick={voice.toggle}
+              aria-pressed={voice.phase !== "idle"}
+              title={
+                voice.phase === "listening"
+                  ? "点击完成语音识别（Alt+V）"
+                  : voice.phase === "transcribing"
+                    ? "正在转写语音…"
+                    : "语音输入指令（Alt+V）"
+              }
+            >
+              <MicIcon active={voice.phase === "listening"} />
+              <span>
+                {voice.phase === "listening"
+                  ? "完成"
+                  : voice.phase === "starting"
+                    ? "启动中"
+                    : voice.phase === "transcribing"
+                      ? "识别中"
+                      : "语音"}
+              </span>
+            </button>
+            <button
+              type="button"
               className="btn"
               disabled={!props.enabled}
-              onClick={() => void pickImages()}
+              onClick={() => void pickFiles()}
+              title="附加任意文件或图片（支持多选、拖拽或粘贴：日志 / PDF / Word / Excel / ZIP / 代码 / 截图）"
             >
-              附加图片
+              📎 附加文件
             </button>
             {busy ? (
               <button type="button" className="btn danger" onClick={() => void stop()}>
@@ -1587,7 +2366,7 @@ export function AgentStudio(props: {
             <button
               type="button"
               className="btn primary"
-              disabled={!props.enabled || (!text.trim() && images.length === 0)}
+              disabled={!props.enabled || (!text.trim() && images.length === 0 && attachedFiles.length === 0)}
               onClick={() => void send()}
             >
               {busy ? "排队" : "运行"}
@@ -1595,6 +2374,43 @@ export function AgentStudio(props: {
           </div>
         </div>
       </div>
+      <ArtifactModal
+        artifact={activeArtifact}
+        onClose={() => setActiveArtifact(null)}
+        onProceed={proceedWithArtifact}
+        onOpenFile={props.onOpenFile}
+        onStatus={props.onStatus}
+        disabled={!props.enabled || busy}
+      />
+      {lightbox ? (
+        <div
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`预览图片 ${lightbox.name}`}
+          onClick={() => setLightbox(null)}
+        >
+          <div className="lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-head">
+              <div className="lightbox-meta">
+                <span className="lightbox-name">{lightbox.name}</span>
+                {lightbox.path ? <span className="lightbox-path">{lightbox.path}</span> : null}
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setLightbox(null)}
+                aria-label="关闭预览"
+              >
+                关闭
+              </button>
+            </div>
+            <div className="lightbox-body">
+              <img src={lightbox.src} alt={lightbox.name} className="lightbox-img" />
+            </div>
+          </div>
+        </div>
+      ) : null}
     </>
   );
 }
