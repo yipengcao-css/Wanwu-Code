@@ -50,10 +50,19 @@ export function SettingsDrawer(props: {
   const [kustoCloud, setKustoCloud] = useState<"AzureChinaCloud" | "AzureCloud">("AzureChinaCloud");
   const [kustoAuthMethod, setKustoAuthMethod] = useState<"azure-cli" | "service-principal">("azure-cli");
   const [kustoCustomClusters, setKustoCustomClusters] = useState("");
+  const [kustoEpassAutoRenew, setKustoEpassAutoRenew] = useState(true);
   const [kustoClusterCount, setKustoClusterCount] = useState(19);
   const [kustoExternal, setKustoExternal] = useState(false);
   const [kustoAuthBusy, setKustoAuthBusy] = useState(false);
   const [kustoAuthText, setKustoAuthText] = useState<string | null>(null);
+  const [epassBusy, setEpassBusy] = useState(false);
+  const [epassIsWin, setEpassIsWin] = useState(true);
+  const [epassWatching, setEpassWatching] = useState(false);
+  const [epassPinBlocked, setEpassPinBlocked] = useState(false);
+  const [epassPinRemMin, setEpassPinRemMin] = useState(0);
+  const [epassMissingDeps, setEpassMissingDeps] = useState<string[]>([]);
+  const [epassSummary, setEpassSummary] = useState<string | null>(null);
+  const [epassFeedback, setEpassFeedback] = useState<string | null>(null);
   const [voiceEngine, setVoiceEngine] = useState<"auto" | "api" | "windows-winrt" | "windows-dictation">("auto");
   const [voiceLanguage, setVoiceLanguage] = useState("zh-CN");
   const [voiceApiBaseUrl, setVoiceApiBaseUrl] = useState("");
@@ -94,10 +103,12 @@ export function SettingsDrawer(props: {
       setKustoCloud(k.cloud);
       setKustoAuthMethod(k.authMethod);
       setKustoCustomClusters(k.customClustersText);
+      setKustoEpassAutoRenew(k.epassAutoRenew !== false);
       setKustoClusterCount(k.builtinClusterCount);
       setKustoExternal(k.hasExternalOverride);
       setKustoAuthText(null);
     }).catch(() => undefined);
+    void refreshEpassStatus();
     void window.wanwu.voice.getConfig(true).then((v) => {
       setVoiceEngine(v.engine);
       setVoiceLanguage(v.language);
@@ -122,6 +133,47 @@ export function SettingsDrawer(props: {
   }, [props.open, props.onClose]);
 
   if (!props.open) return null;
+
+  async function refreshEpassStatus(): Promise<void> {
+    try {
+      const ep = await window.wanwu.epass.getStatus();
+      setEpassIsWin(ep.isWindows);
+      setEpassWatching(ep.watching);
+      const st = ep.status;
+      setEpassPinBlocked(Boolean(st?.pin_blocked));
+      setEpassPinRemMin(st?.pin_blocked ? Math.max(1, Math.ceil((st.pin_remaining_sec || 0) / 60)) : 0);
+      if (!ep.isWindows) {
+        setEpassSummary("仅支持 Windows 环境");
+        return;
+      }
+      if (!ep.available || !st) {
+        setEpassSummary(
+          `运行时未就绪：${ep.error || "请先确认本机已安装 Python 3"}（已配置规则 ${ep.configuredCertCount} 条）`,
+        );
+        return;
+      }
+      const parts: string[] = [];
+      parts.push(
+        st.token_ok
+          ? `Token 有效（余 ${st.token_remaining_min ?? "?"} 分钟）`
+          : "Token 未登录/已失效",
+      );
+      parts.push(
+        st.matched_cert
+          ? `读卡命中：${st.matched_cert.rule}`
+          : ep.configuredCertCount > 0
+            ? `未命中已配置证书（库内 ${st.cert_count ?? 0} 张）`
+            : "尚未配置账号/证书",
+      );
+      if (st.pin_blocked) {
+        parts.push(`⚠ PIN 冷却中（余 ${Math.max(1, Math.ceil((st.pin_remaining_sec || 0) / 60))} 分钟）`);
+      }
+      if (ep.watching) parts.push("后台守护运行中");
+      setEpassSummary(parts.join(" · "));
+    } catch {
+      setEpassSummary(null);
+    }
+  }
 
   async function save(): Promise<void> {
     setBusy(true);
@@ -165,6 +217,7 @@ export function SettingsDrawer(props: {
         cloud: kustoCloud,
         authMethod: kustoAuthMethod,
         customClustersText: kustoCustomClusters,
+        epassAutoRenew: kustoEpassAutoRenew,
       });
       const vSaved = await window.wanwu.voice.saveConfig({
         engine: voiceEngine,
@@ -408,6 +461,178 @@ export function SettingsDrawer(props: {
                 </button>
               </div>
               {kustoAuthText ? <p className="field-hint">{kustoAuthText}</p> : null}
+
+              {epassIsWin ? (
+                <div className="epass-panel">
+                  <div className="epass-panel-head">
+                    <strong>ePass2003 智能卡自动登录与续期</strong>
+                    <span className="field-hint" style={{ margin: 0 }}>
+                      DPAPI 加密 · Agent 永不接触 PIN
+                    </span>
+                  </div>
+                  <label className="field-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={kustoEpassAutoRenew}
+                      onChange={(e) => setKustoEpassAutoRenew(e.target.checked)}
+                    />
+                    <span>Kusto 遇到 Token 过期/401 时自动调用 ePass 静默续期（仅已插卡且非冷却时触发）</span>
+                  </label>
+                  {epassSummary ? (
+                    <div className={`epass-status-box${epassPinBlocked ? " blocked" : ""}`}>
+                      {epassSummary}
+                      {epassPinBlocked ? (
+                        <div>
+                          防锁卡熔断已生效（剩余约 {epassPinRemMin} 分钟，严禁重试）：请点下方「配置账号与智能卡 PIN」修正 PIN。
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <div className="kusto-auth-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={epassBusy}
+                      onClick={() => {
+                        setEpassBusy(true);
+                        setEpassFeedback("正在启动本地 ePass 桌面配置窗…");
+                        void window.wanwu.epass
+                          .openUi()
+                          .then((r) => {
+                            setEpassFeedback(r.message);
+                            void refreshEpassStatus();
+                          })
+                          .catch((err: unknown) => setEpassFeedback(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setEpassBusy(false));
+                      }}
+                    >
+                      配置账号与智能卡 PIN
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={epassBusy}
+                      onClick={() => {
+                        setEpassBusy(true);
+                        setEpassFeedback("正在执行 ePass 环境与读卡体检…");
+                        void window.wanwu.epass
+                          .doctor()
+                          .then((d) => {
+                            setEpassMissingDeps(d.missingDeps);
+                            if (!d.available) {
+                              setEpassFeedback(`体检失败：${d.error || "请检查 Python 3 环境"}`);
+                              return;
+                            }
+                            const depNote = d.missingDeps.length
+                              ? `缺失依赖：${d.missingDeps.join(", ")}`
+                              : "依赖 OK (playwright + pywinauto)";
+                            const cardNote = d.matched_cert
+                              ? `命中证书：${d.matched_cert.rule}`
+                              : `读卡器 ${d.readers.length} 个 · 有效证书 ${d.certs.length} 张（未命中规则）`;
+                            setEpassFeedback(
+                              `Python ${d.python ?? "?"} · ${depNote} · ${cardNote} · 已配置规则 ${d.configured_certs} 条（可解密 PIN ${d.decryptable_pins} 条）`,
+                            );
+                            void refreshEpassStatus();
+                          })
+                          .catch((err: unknown) => setEpassFeedback(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setEpassBusy(false));
+                      }}
+                    >
+                      体检 ePass 环境
+                    </button>
+                    {epassMissingDeps.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={epassBusy}
+                        onClick={() => {
+                          setEpassBusy(true);
+                          setEpassFeedback("正在安装 Python 依赖（playwright / pywinauto，复用系统 Edge）…");
+                          void window.wanwu.epass
+                            .installDeps()
+                            .then((r) => {
+                              setEpassFeedback(r.ok ? `安装成功 ✓：${r.output.slice(-180)}` : `安装失败：${r.output.slice(-220)}`);
+                              if (r.ok) setEpassMissingDeps([]);
+                              void refreshEpassStatus();
+                            })
+                            .catch((err: unknown) => setEpassFeedback(err instanceof Error ? err.message : String(err)))
+                            .finally(() => setEpassBusy(false));
+                        }}
+                      >
+                        一键安装 Python 依赖
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={epassBusy || epassPinBlocked}
+                      title={epassPinBlocked ? "PIN 冷却期严禁重试，请先打开配置窗修正 PIN" : "执行一次 ePass 智能卡自动登录"}
+                      onClick={() => {
+                        setEpassBusy(true);
+                        setEpassFeedback("正在执行 ePass 智能卡自动登录（没插卡会自动安静跳过）…");
+                        void window.wanwu.epass
+                          .login()
+                          .then((r) => {
+                            setEpassFeedback(r.message);
+                            void refreshEpassStatus();
+                          })
+                          .catch((err: unknown) => setEpassFeedback(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setEpassBusy(false));
+                      }}
+                    >
+                      立即 ePass 登录
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={epassBusy}
+                      onClick={() => {
+                        setEpassBusy(true);
+                        const op = epassWatching ? window.wanwu.epass.watchStop() : window.wanwu.epass.watchStart();
+                        void op
+                          .then((r) => {
+                            setEpassWatching(r.watching);
+                            setEpassFeedback(r.message);
+                            void refreshEpassStatus();
+                          })
+                          .catch((err: unknown) => setEpassFeedback(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setEpassBusy(false));
+                      }}
+                    >
+                      {epassWatching ? "停止后台保活守护" : "启动后台保活守护"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={epassBusy}
+                      onClick={() => {
+                        setEpassBusy(true);
+                        void window.wanwu.epass
+                          .toggleTask(true)
+                          .then((r) => setEpassFeedback(r.message))
+                          .catch((err: unknown) => setEpassFeedback(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setEpassBusy(false));
+                      }}
+                    >
+                      注册开机自启
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={epassBusy}
+                      onClick={() => {
+                        void window.wanwu.epass.openLogOrShot("log").then((r) => {
+                          if (!r.ok && r.error) setEpassFeedback(`无法打开日志：${r.error}`);
+                        });
+                      }}
+                    >
+                      查看日志
+                    </button>
+                  </div>
+                  {epassFeedback ? <p className="field-hint">{epassFeedback}</p> : null}
+                </div>
+              ) : null}
+
               <label className="field">
                 <span className="field-label">追加自定义 Kusto 集群（可选，每行：集群URL,默认库名）</span>
                 <textarea

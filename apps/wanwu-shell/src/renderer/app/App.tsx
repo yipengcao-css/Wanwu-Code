@@ -133,6 +133,15 @@ export function App() {
     enabled: true,
     count: 19,
   });
+  const [epassAlert, setEpassAlert] = useState<{
+    event: string;
+    reason: string;
+    cdpPort: number;
+    screenshotPath: string;
+    logPath: string;
+    url: string;
+    timestamp: number;
+  } | null>(null);
 
   useEffect(() => {
     setRecentFiles((prev) => rememberViewed(prev, activePath));
@@ -310,6 +319,19 @@ export function App() {
       .then((k) => setKustoBadge({ enabled: k.enabled, count: k.builtinClusterCount }))
       .catch(() => undefined);
   }, [settingsOpen]);
+
+  useEffect(() => {
+    return window.wanwu.epass.onEvent((evt) => {
+      setEpassAlert(evt);
+      if (evt.event === "pin_rejected") {
+        setStatus("ePass PIN 被拒，已进入 24h 防锁卡冷却（请打开设置修正 PIN，禁止重试）");
+      } else if (evt.event === "handover") {
+        setStatus(`ePass 登录遇阻进入 60s 接力窗 · ${evt.reason || "page_stalled"}`);
+      } else {
+        setStatus(`ePass 登录异常 · ${evt.reason || "fail"}`);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const offChanged = window.wanwu.workspace.onChanged((dir) => {
@@ -960,6 +982,75 @@ export function App() {
           setStatus(s.model?.trim() ? `已更新模型 · ${label}` : "已保存设置");
         }}
       />
+
+      {epassAlert ? (
+        <div
+          className={`epass-alert-toast${epassAlert.event === "pin_rejected" ? " danger" : ""}`}
+          role="alert"
+        >
+          <div className="epass-alert-title">
+            {epassAlert.event === "pin_rejected"
+              ? "ePass 智能卡 PIN 被拒 · 已触发 24h 防锁卡冷却"
+              : epassAlert.event === "handover"
+                ? "ePass 自动登录遇阻 · 已进入 60s 接力窗"
+                : "ePass 自动登录异常"}
+          </div>
+          <div>
+            原因：{epassAlert.reason || epassAlert.event}
+            {epassAlert.url ? ` · 页面：${epassAlert.url}` : ""}
+            {epassAlert.event === "pin_rejected"
+              ? "（严禁自动重试，请打开 ePass 配置窗核对并更新 PIN）"
+              : ""}
+          </div>
+          <div className="epass-alert-actions">
+            {epassAlert.event === "pin_rejected" ? (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  void window.wanwu.epass.openUi();
+                }}
+              >
+                打开 ePass 配置窗修正 PIN
+              </button>
+            ) : null}
+            {epassAlert.screenshotPath ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  void window.wanwu.epass.openLogOrShot("screenshot", epassAlert.screenshotPath);
+                }}
+              >
+                查看现场截图
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void window.wanwu.epass.openLogOrShot("log");
+              }}
+            >
+              查看日志
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setSettingsOpen(true)}
+            >
+              打开设置
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setEpassAlert(null)}
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {perm ? (
         <ConfirmModal

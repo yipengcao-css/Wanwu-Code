@@ -18,6 +18,8 @@ extraResources:
     to: wanwu-cli
   - from: resources/skill-packs/azure-ops
     to: skill-packs/azure-ops
+  - from: resources/epass-login
+    to: epass-login
 extraMetadata:
   main: dist/electron/main.js
 asar: true

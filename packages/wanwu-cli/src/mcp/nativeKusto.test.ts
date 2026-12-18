@@ -116,4 +116,165 @@ describe("NativeKustoMcpClient", () => {
 
     await expect(client.callTool("execute-query", { query: ".drop table GatewayLogs" })).rejects.toThrow(/只读/);
   });
+
+  it("auto-renews via ePass on HTTP 401 when smart card is matched and retries query", async () => {
+    let tokenCalls = 0;
+    const runLogin = vi.fn(async () => ({
+      ok: true,
+      code: 0,
+      reason: "ok",
+      user: "demo@example.com",
+      message: "ePass 自动登录成功 ✓",
+    }));
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const auth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+      if (auth === "Bearer stale-token") {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            FrameType: "DataTable",
+            TableKind: "PrimaryResult",
+            Columns: [{ ColumnName: "Ok" }],
+            Rows: [["recovered"]],
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new NativeKustoMcpClient({
+      fetchImpl: fetchMock,
+      autoRenewEnabled: true,
+      authChecker: async () => ({ azInstalled: true, loggedIn: false, cloud: "AzureChinaCloud" }),
+      tokenProvider: async () => {
+        tokenCalls += 1;
+        return {
+          token: runLogin.mock.calls.length > 0 ? "fresh-token" : "stale-token",
+          expiresAtMs: Date.now() + 600_000,
+        };
+      },
+      epassProvider: {
+        isAvailable: () => true,
+        getStatus: async () => ({
+          available: true,
+          token_ok: false,
+          pin_blocked: false,
+          pin_remaining_sec: 0,
+          cert_count: 1,
+          matched_cert: { cert: "Demo (SmartCard)", rule: "Demo" },
+        }),
+        getDoctor: async () => ({ available: true, dependencies: { playwright: true, pywinauto: true } }),
+        runLogin,
+        switchToChinaCloud: async () => true,
+      },
+    });
+    await client.start();
+
+    const out = await client.callTool("execute-query", {
+      cluster_url: "aznwchinamc",
+      query: "GatewayLogs | take 1",
+    });
+    expect(out).toContain("recovered");
+    expect(runLogin).toHaveBeenCalledTimes(1);
+    expect(tokenCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("blocks auto-renew immediately when ePass is in 24h PIN cooldown (anti-lockout)", async () => {
+    const runLogin = vi.fn(async () => ({
+      ok: true,
+      code: 0,
+      reason: "ok",
+      message: "ok",
+    }));
+    const client = new NativeKustoMcpClient({
+      autoRenewEnabled: true,
+      authChecker: async () => ({ azInstalled: true, loggedIn: false, cloud: "AzureChinaCloud" }),
+      tokenProvider: async () => {
+        throw new Error("Please run 'az login' to setup account.");
+      },
+      epassProvider: {
+        isAvailable: () => true,
+        getStatus: async () => ({
+          available: true,
+          token_ok: false,
+          pin_blocked: true,
+          pin_remaining_sec: 7200,
+          cert_count: 1,
+          matched_cert: { cert: "Demo (SmartCard)", rule: "Demo" },
+        }),
+        getDoctor: async () => ({ available: true }),
+        runLogin,
+        switchToChinaCloud: async () => true,
+      },
+    });
+    await client.start();
+
+    await expect(
+      client.callTool("execute-query", { cluster_url: "aznwchinamc", query: "GatewayLogs | take 1" }),
+    ).rejects.toThrow(/防锁卡冷却/);
+    expect(runLogin).not.toHaveBeenCalled();
+
+    const statusOut = await client.callTool("epass-status", {});
+    expect(statusOut).toContain("冷却中");
+  });
+
+  it("switches to AzureChinaCloud automatically when az is pointed at global AzureCloud", async () => {
+    const switchToChinaCloud = vi.fn(async () => true);
+    const runLogin = vi.fn(async () => ({
+      ok: true,
+      code: 0,
+      reason: "ok",
+      message: "ePass 自动登录成功 ✓",
+    }));
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify([
+          {
+            FrameType: "DataTable",
+            TableKind: "PrimaryResult",
+            Columns: [{ ColumnName: "Status" }],
+            Rows: [["china-ok"]],
+          },
+        ]),
+        { status: 200 },
+      ),
+    ) as unknown as typeof fetch;
+
+    const client = new NativeKustoMcpClient({
+      fetchImpl: fetchMock,
+      autoRenewEnabled: true,
+      authChecker: async () => ({ azInstalled: true, loggedIn: false, cloud: "AzureCloud" }),
+      tokenProvider: async () => {
+        if (switchToChinaCloud.mock.calls.length === 0) {
+          throw new Error("AADSTS token error");
+        }
+        return { token: "china-token", expiresAtMs: Date.now() + 600_000 };
+      },
+      epassProvider: {
+        isAvailable: () => true,
+        getStatus: async () => ({
+          available: true,
+          token_ok: false,
+          pin_blocked: false,
+          pin_remaining_sec: 0,
+          cert_count: 1,
+          matched_cert: { cert: "Demo (SmartCard)", rule: "Demo" },
+        }),
+        getDoctor: async () => ({ available: true }),
+        runLogin,
+        switchToChinaCloud,
+      },
+    });
+    await client.start();
+
+    const out = await client.callTool("execute-query", {
+      cluster_url: "aznwchinamc",
+      query: "GatewayLogs | take 1",
+    });
+    expect(out).toContain("china-ok");
+    expect(switchToChinaCloud).toHaveBeenCalledTimes(1);
+    expect(runLogin).toHaveBeenCalledTimes(1);
+  });
 });

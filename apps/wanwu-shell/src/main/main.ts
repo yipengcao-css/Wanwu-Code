@@ -37,6 +37,7 @@ import {
 } from "./ipc/browser.js";
 import { registerMailIpc } from "./ipc/mail.js";
 import { registerKustoIpc } from "./ipc/kusto.js";
+import { disposeEpass, registerEpassIpc } from "./ipc/epass.js";
 import { disposeVoice, registerVoiceIpc } from "./ipc/voice.js";
 import { ensureUserSkillPackInstalled } from "./skillPackInstall.js";
 
@@ -203,6 +204,7 @@ app.whenReady().then(() => {
     () => mainWindow,
   );
   registerKustoIpc();
+  registerEpassIpc(() => mainWindow);
   registerVoiceIpc(
     () => workspaceRoot,
     () => mainWindow,
@@ -246,6 +248,7 @@ app.on("window-all-closed", () => {
   disposeAcp();
   disposeLsp();
   disposeTerm();
+  disposeEpass();
   disposeVoice();
   if (process.platform !== "darwin") app.quit();
 });

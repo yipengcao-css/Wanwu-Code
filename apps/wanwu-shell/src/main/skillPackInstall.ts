@@ -25,7 +25,9 @@ function readPackRevision(dir: string): string {
 
 function packLooksInstalled(dest: string): boolean {
   return (
-    existsSync(join(dest, "AKS", "SKILL.md")) && existsSync(join(dest, "kusto-adx", "SKILL.md"))
+    existsSync(join(dest, "AKS", "SKILL.md")) &&
+    existsSync(join(dest, "kusto-adx", "SKILL.md")) &&
+    existsSync(join(dest, "epass-login-ops", "SKILL.md"))
   );
 }
 

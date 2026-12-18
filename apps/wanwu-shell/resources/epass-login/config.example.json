@@ -1,0 +1,21 @@
+{
+  "account": "oe-yourname",
+  "certs": [
+    {
+      "match": "Your Cert Name",
+      "pin": "<encrypted-by-ui-or-manage>"
+    }
+  ],
+  "settings": {
+    "domain": "@cme.gbl",
+    "use_edge_policy": true,
+    "use_login_hint": false,
+    "manual_fallback_sec": 60,
+    "check_interval_sec": 600,
+    "force_hour": 8,
+    "keepalive_sec": 180,
+    "cdp_port": 9222,
+    "on_fallback_cmd": "",
+    "on_fail_cmd": ""
+  }
+}

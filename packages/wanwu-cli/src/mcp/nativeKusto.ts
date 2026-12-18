@@ -3,6 +3,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import {
+  createDefaultEpassProvider,
+  decideKustoAuthRecovery,
+  isChinaClusterOrCloud,
+  isEpassAutoRenewEnabled,
+  type EpassProvider,
+} from "./epassBridge.js";
 import type { McpClient, McpTool } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -32,6 +39,10 @@ export interface NativeKustoOptions {
   authChecker?: () => Promise<KustoAuthStatus>;
   /** Override cluster registry for unit tests. */
   clusters?: KustoClusterEntry[];
+  /** Override ePass2003 integration provider for unit tests. */
+  epassProvider?: EpassProvider;
+  /** Override auto-renew behavior (defaults to WANWU_EPASS_AUTO_RENEW !== "0"). */
+  autoRenewEnabled?: boolean;
   /** Query timeout in milliseconds (default 120_000). */
   timeoutMs?: number;
 }
@@ -498,6 +509,41 @@ const NATIVE_KUSTO_TOOLS: McpTool[] = [
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   },
+  {
+    name: "epass-status",
+    description:
+      "查看本机 ePass2003 智能卡与 Azure Token 状态（Token 剩余分钟数、是否命中已配置智能卡证书、24 小时防锁卡 PIN 冷却状态与最近结果；绝不输出 PIN 或 Token）。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: "epass-doctor",
+    description:
+      "一键体检 ePass2003 自动登录环境（Python、playwright/pywinauto 依赖、Azure CLI、智能卡读卡器、证书库匹配与可解密 PIN 数量）。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
+  {
+    name: "epass-login",
+    description:
+      "安全触发一次 ePass2003 智能卡 Azure 自动登录。内置防锁卡熔断：若 pin_blocked 为 true 则直接拒绝执行（严禁重试）；严禁向用户索取或代填 PIN。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        skip_preflight: {
+          type: "boolean",
+          description: "是否跳过前置证书库预检（默认 false，通常保持 false 避免没插卡时乱弹浏览器）",
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },
 ];
 
 /**
@@ -508,7 +554,11 @@ export class NativeKustoMcpClient implements McpClient {
   readonly name = "kusto-mcp";
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly epass: EpassProvider;
+  private readonly autoRenewEnabled: boolean;
   private readonly tokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+  private renewInFlight: Promise<{ recovered: boolean; reason?: string }> | null = null;
+  private lastRenewFailureAtMs = 0;
   private clusters: KustoClusterEntry[] = [];
   private activeCluster: string | undefined;
   private activeDatabase: string | undefined;
@@ -516,6 +566,8 @@ export class NativeKustoMcpClient implements McpClient {
   constructor(private readonly opts: NativeKustoOptions = {}) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 120_000;
+    this.epass = opts.epassProvider ?? createDefaultEpassProvider();
+    this.autoRenewEnabled = opts.autoRenewEnabled ?? isEpassAutoRenewEnabled();
   }
 
   async start(): Promise<void> {
@@ -612,28 +664,134 @@ export class NativeKustoMcpClient implements McpClient {
     return { ok: true, clusterUrl: allowed.origin, database };
   }
 
-  private async getToken(clusterOrigin: string, forceRefresh = false): Promise<string> {
+  private async tryAutoRenewAuth(
+    clusterOrigin: string,
+  ): Promise<{ recovered: boolean; reason?: string }> {
+    if (this.renewInFlight) return this.renewInFlight;
+    this.renewInFlight = (async () => {
+      try {
+        const authStatus = this.opts.authChecker
+          ? await this.opts.authChecker()
+          : await checkAzCliAuth();
+        const epassStatus = this.epass.isAvailable() ? await this.epass.getStatus() : null;
+        const expectChinaCloud = isChinaClusterOrCloud(clusterOrigin);
+        let decision = decideKustoAuthRecovery({
+          epassStatus,
+          currentCloud: authStatus.cloud,
+          expectChinaCloud,
+          autoRenewEnabled: this.autoRenewEnabled,
+        });
+
+        if (decision.action === "block_pin_cooldown") {
+          return { recovered: false, reason: decision.message };
+        }
+
+        if (decision.action === "switch_cloud_first") {
+          const switched = await this.epass.switchToChinaCloud();
+          if (!switched) {
+            return {
+              recovered: false,
+              reason: `${decision.message} 但自动执行 az cloud set --name AzureChinaCloud 失败，请手动切换后重试。`,
+            };
+          }
+          decision = decideKustoAuthRecovery({
+            epassStatus,
+            currentCloud: "AzureChinaCloud",
+            expectChinaCloud,
+            autoRenewEnabled: this.autoRenewEnabled,
+          });
+          // If card is not ready for auto-login, still allow one token retry in case China token is already cached.
+          if (decision.action !== "epass_login") {
+            this.tokenCache.delete(clusterOrigin);
+            return { recovered: true };
+          }
+        }
+
+        if (decision.action === "epass_login") {
+          if (this.lastRenewFailureAtMs > 0 && Date.now() - this.lastRenewFailureAtMs < 30_000) {
+            return {
+              recovered: false,
+              reason: "ePass 自动续期刚失败，请稍候或打开「设置 → Kusto / ePass」查看详情（避免高频重复弹窗）。",
+            };
+          }
+          const loginRes = await this.epass.runLogin({ skipPreflight: false });
+          if (loginRes.ok) {
+            this.lastRenewFailureAtMs = 0;
+            this.tokenCache.delete(clusterOrigin);
+            return { recovered: true };
+          }
+          this.lastRenewFailureAtMs = Date.now();
+          return { recovered: false, reason: loginRes.message };
+        }
+
+        return { recovered: false, reason: decision.message };
+      } catch (err) {
+        this.lastRenewFailureAtMs = Date.now();
+        return {
+          recovered: false,
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    })().finally(() => {
+      this.renewInFlight = null;
+    });
+    return this.renewInFlight;
+  }
+
+  private async getToken(
+    clusterOrigin: string,
+    forceRefresh = false,
+    allowAutoRenew = true,
+  ): Promise<string> {
     if (!forceRefresh) {
       const cached = this.tokenCache.get(clusterOrigin);
       if (cached && cached.expiresAtMs - Date.now() > 5 * 60_000) {
         return cached.token;
       }
     }
-    let acquired: { token: string; expiresAtMs: number };
-    if (this.opts.tokenProvider) {
-      acquired = await this.opts.tokenProvider(clusterOrigin);
-    } else if (process.env.KUSTO_ACCESS_TOKEN?.trim()) {
-      acquired = { token: process.env.KUSTO_ACCESS_TOKEN.trim(), expiresAtMs: Date.now() + 15 * 60_000 };
-    } else if (
-      process.env.KUSTO_AUTH_METHOD?.trim().toLowerCase() === "service-principal" ||
-      (process.env.AZURE_TENANT_ID && process.env.AZURE_CLIENT_ID && process.env.AZURE_CLIENT_SECRET)
-    ) {
-      acquired = await fetchSpToken(clusterOrigin, this.fetchImpl);
-    } else {
-      acquired = await fetchAzCliToken(clusterOrigin);
+    const acquire = async (): Promise<{ token: string; expiresAtMs: number }> => {
+      if (this.opts.tokenProvider) {
+        return this.opts.tokenProvider(clusterOrigin);
+      }
+      if (process.env.KUSTO_ACCESS_TOKEN?.trim()) {
+        return { token: process.env.KUSTO_ACCESS_TOKEN.trim(), expiresAtMs: Date.now() + 15 * 60_000 };
+      }
+      if (
+        process.env.KUSTO_AUTH_METHOD?.trim().toLowerCase() === "service-principal" ||
+        (process.env.AZURE_TENANT_ID && process.env.AZURE_CLIENT_ID && process.env.AZURE_CLIENT_SECRET)
+      ) {
+        return fetchSpToken(clusterOrigin, this.fetchImpl);
+      }
+      return fetchAzCliToken(clusterOrigin);
+    };
+
+    try {
+      const acquired = await acquire();
+      this.tokenCache.set(clusterOrigin, acquired);
+      return acquired.token;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isSpOrEnvToken =
+        Boolean(process.env.KUSTO_ACCESS_TOKEN?.trim()) ||
+        process.env.KUSTO_AUTH_METHOD?.trim().toLowerCase() === "service-principal" ||
+        Boolean(process.env.AZURE_TENANT_ID && process.env.AZURE_CLIENT_ID && process.env.AZURE_CLIENT_SECRET);
+      if (!allowAutoRenew || isSpOrEnvToken || /未检测到 Azure CLI/i.test(msg)) {
+        throw err;
+      }
+      if (!this.epass.isAvailable() && !this.opts.authChecker) {
+        throw err;
+      }
+      const recovery = await this.tryAutoRenewAuth(clusterOrigin);
+      if (recovery.recovered) {
+        const retried = await acquire();
+        this.tokenCache.set(clusterOrigin, retried);
+        return retried.token;
+      }
+      if (recovery.reason) {
+        throw new Error(recovery.reason);
+      }
+      throw err;
     }
-    this.tokenCache.set(clusterOrigin, acquired);
-    return acquired.token;
   }
 
   private async runKustoRequest(
@@ -654,8 +812,9 @@ export class NativeKustoMcpClient implements McpClient {
 
     const executeOnce = async (
       forceRefresh: boolean,
+      allowAutoRenew = true,
     ): Promise<{ status: number; ok: boolean; text: string }> => {
-      const token = await this.getToken(clusterOrigin, forceRefresh);
+      const token = await this.getToken(clusterOrigin, forceRefresh, allowAutoRenew);
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
       try {
@@ -678,14 +837,23 @@ export class NativeKustoMcpClient implements McpClient {
       }
     };
 
-    let res = await executeOnce(false);
+    let res = await executeOnce(false, true);
     if (res.status === 401) {
       this.tokenCache.delete(clusterOrigin);
-      res = await executeOnce(true);
+      res = await executeOnce(true, true);
+    }
+    if (res.status === 401 && (this.epass.isAvailable() || this.opts.authChecker)) {
+      const recovery = await this.tryAutoRenewAuth(clusterOrigin);
+      if (recovery.recovered) {
+        this.tokenCache.delete(clusterOrigin);
+        res = await executeOnce(true, false);
+      } else if (recovery.reason) {
+        throw new Error(`HTTP 401 认证失败（${clusterOrigin}）：${recovery.reason}`);
+      }
     }
     if (res.status === 401) {
       throw new Error(
-        `HTTP 401 认证失败（${clusterOrigin}）：Token 无效或已过期。请在终端执行 az cloud set --name AzureChinaCloud && az login 后重试。`,
+        `HTTP 401 认证失败（${clusterOrigin}）：Token 无效或已过期。请在设置中检查 ePass / Azure 登录状态或执行 az cloud set --name AzureChinaCloud && az login 后重试。`,
       );
     }
     if (res.status === 403) {
@@ -739,6 +907,23 @@ export class NativeKustoMcpClient implements McpClient {
         ...(status.subscription ? [`当前订阅: ${status.subscription}`] : []),
         ...(status.error ? [`错误信息: ${status.error}`] : []),
       ];
+      if (this.epass.isAvailable()) {
+        const ep = await this.epass.getStatus();
+        if (ep.available) {
+          lines.push(
+            `ePass 自动续期: ${this.autoRenewEnabled ? "已开启" : "已关闭"}`,
+            ep.token_ok
+              ? `Token 剩余: 约 ${ep.token_remaining_min ?? "?"} 分钟${ep.token_expires_on ? `（到期 ${ep.token_expires_on}）` : ""}`
+              : `Token 状态: 无效${ep.token_error ? `（${ep.token_error.slice(0, 140)}）` : ""}`,
+            ep.matched_cert
+              ? `智能卡读卡: 命中 ${ep.matched_cert.cert}（规则: ${ep.matched_cert.rule}）`
+              : `智能卡读卡: 未命中已配置证书（证书库共 ${ep.cert_count ?? 0} 张有效证书）`,
+            ep.pin_blocked
+              ? `PIN 冷却: ⚠ 冷却中（剩余约 ${Math.max(1, Math.ceil(ep.pin_remaining_sec / 60))} 分钟，严禁重试，请在设置打开 ePass 面板修正 PIN）`
+              : "PIN 冷却: 正常",
+          );
+        }
+      }
       const testCluster = typeof args.cluster_url === "string" ? args.cluster_url.trim() : "";
       if (testCluster) {
         const resolved = this.resolveCluster(testCluster, "probe");
@@ -756,6 +941,82 @@ export class NativeKustoMcpClient implements McpClient {
         }
       }
       return lines.join("\n");
+    }
+
+    if (name === "epass-status") {
+      if (!this.epass.isAvailable()) {
+        return "未检测到本机 ePass 运行时（~/.wanwu/epass-login/Start.py，仅支持 Windows）。";
+      }
+      const ep = await this.epass.getStatus();
+      if (!ep.available) {
+        return `ePass 状态查询失败：${ep.error || "请先运行 epass-doctor 检查 Python 环境"}`;
+      }
+      const lines = [
+        `ePass 运行目录: ${ep.runtimeDir ?? "~/.wanwu/epass-login"}`,
+        `自动续期开关: ${this.autoRenewEnabled ? "已开启" : "已关闭"}`,
+        `Azure CLI: ${ep.az_path || "未找到"}`,
+        ep.token_ok
+          ? `Token 状态: 有效（剩余约 ${ep.token_remaining_min ?? "?"} 分钟${ep.token_expires_on ? `，到期 ${ep.token_expires_on}` : ""}）`
+          : `Token 状态: 无效${ep.token_error ? `（${ep.token_error.slice(0, 160)}）` : ""}`,
+        ...(ep.account?.user ? [`当前账号: ${ep.account.user}${ep.account.sub ? ` | 订阅: ${ep.account.sub}` : ""}`] : []),
+        ep.matched_cert
+          ? `智能卡读卡: 命中 ${ep.matched_cert.cert}（规则: ${ep.matched_cert.rule}）`
+          : `智能卡读卡: 未命中已配置证书（有效证书 ${ep.cert_count ?? 0} 张${ep.cert_error ? `，错误: ${ep.cert_error}` : ""}）`,
+        ep.pin_blocked
+          ? `PIN 冷却: ⚠ 冷却中（剩余约 ${Math.max(1, Math.ceil(ep.pin_remaining_sec / 60))} 分钟，严禁重试，请在桌面 ePass 配置窗修正 PIN）`
+          : "PIN 冷却: 正常",
+        ...(ep.last_result ? [`最近登录结果: ${ep.last_result}${ep.last_reason ? ` (${ep.last_reason})` : ""}`] : []),
+      ];
+      return lines.join("\n");
+    }
+
+    if (name === "epass-doctor") {
+      if (!this.epass.isAvailable()) {
+        return "未检测到本机 ePass 运行时（~/.wanwu/epass-login/Start.py，仅支持 Windows）。";
+      }
+      const doc = await this.epass.getDoctor();
+      if (!doc.available) {
+        return `ePass 体检失败：${doc.error || "请确认本机已安装 Python 3"}`;
+      }
+      const deps = doc.dependencies ?? {};
+      const missing = Object.entries(deps)
+        .filter(([k, ok]) => (k === "playwright" || k === "pywinauto") && !ok)
+        .map(([k]) => k);
+      const lines = [
+        `Python: ${doc.python ?? "?"} (${doc.python_exe ?? "?"})`,
+        `管理员权限: ${doc.is_admin ? "是" : "否（Edge 策略将降级 HKCU/UIA）"}`,
+        `桌面交互态: ${doc.interactive_ready ? "就绪" : "未连接或已锁屏"}`,
+        `Azure CLI: ${doc.az_path || "缺失"}`,
+        `核心依赖: playwright=${deps.playwright ? "OK" : "缺失"} · pywinauto=${deps.pywinauto ? "OK" : "缺失"} · tkinter=${deps.tkinter ? "OK" : "缺失"}`,
+        `读卡器: ${doc.readers?.length ? doc.readers.join(", ") : "未检测到"}`,
+        `已识别有效证书 (${doc.certs?.length ?? 0}):`,
+        ...(doc.certs?.length ? doc.certs.map((c) => `  - ${c}`) : ["  - (无)"]),
+        doc.matched_cert
+          ? `证书匹配: 命中 ${doc.matched_cert.cert}（规则: ${doc.matched_cert.rule}）`
+          : "证书匹配: 未命中 config.json 中的规则",
+        `已配置证书规则: ${doc.configured_certs ?? 0} 条（可解密 PIN: ${doc.decryptable_pins ?? 0} 条）`,
+        ...(missing.length
+          ? [
+              `建议操作: 缺失依赖 ${missing.join(" / ")}，请在 Wanwu「设置 → Kusto / ePass」点击「一键安装 Python 依赖」（复用系统 Edge，无需 playwright install）。`,
+            ]
+          : []),
+      ];
+      return lines.join("\n");
+    }
+
+    if (name === "epass-login") {
+      if (!this.epass.isAvailable()) {
+        return "未检测到本机 ePass 运行时（~/.wanwu/epass-login/Start.py，仅支持 Windows）。";
+      }
+      const status = this.opts.authChecker ? await this.opts.authChecker() : await checkAzCliAuth();
+      if (isChinaClusterOrCloud(this.activeCluster) && status.cloud && status.cloud.toLowerCase() !== "azurechinacloud") {
+        await this.epass.switchToChinaCloud();
+      }
+      const res = await this.epass.runLogin({ skipPreflight: args.skip_preflight === true });
+      if (res.ok) {
+        this.tokenCache.clear();
+      }
+      return res.message;
     }
 
     if (name === "initialize-connection") {

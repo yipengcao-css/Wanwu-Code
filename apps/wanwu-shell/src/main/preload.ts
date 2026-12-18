@@ -222,6 +222,7 @@ export type WanwuBridge = {
       cloud: "AzureChinaCloud" | "AzureCloud";
       authMethod: "azure-cli" | "service-principal";
       customClustersText: string;
+      epassAutoRenew: boolean;
       builtinClusterCount: number;
       hasExternalOverride: boolean;
     }>;
@@ -230,11 +231,13 @@ export type WanwuBridge = {
       cloud?: "AzureChinaCloud" | "AzureCloud";
       authMethod?: "azure-cli" | "service-principal";
       customClustersText?: string;
+      epassAutoRenew?: boolean;
     }) => Promise<{
       enabled: boolean;
       cloud: "AzureChinaCloud" | "AzureCloud";
       authMethod: "azure-cli" | "service-principal";
       customClustersText: string;
+      epassAutoRenew: boolean;
       builtinClusterCount: number;
       hasExternalOverride: boolean;
     }>;
@@ -256,6 +259,77 @@ export type WanwuBridge = {
       tenantId?: string;
       error?: string;
     }>;
+  };
+  epass: {
+    getStatus: () => Promise<{
+      available: boolean;
+      isWindows: boolean;
+      runtimeDir: string | null;
+      configReady: boolean;
+      accountConfigured: string;
+      configuredCertCount: number;
+      watching: boolean;
+      status: {
+        az_path?: string | null;
+        token_ok?: boolean;
+        token_expires_on?: string | null;
+        token_remaining_min?: number | null;
+        token_error?: string;
+        account?: { user?: string; sub?: string; id?: string } | null;
+        pin_blocked: boolean;
+        pin_remaining_sec: number;
+        cert_count?: number;
+        matched_cert?: { cert: string; rule: string } | null;
+        cert_error?: string;
+        last_result?: string;
+        last_reason?: string;
+      } | null;
+      error?: string;
+    }>;
+    doctor: () => Promise<{
+      available: boolean;
+      runtimeDir: string | null;
+      python?: string;
+      python_exe?: string;
+      is_admin?: boolean;
+      interactive_ready?: boolean;
+      az_path?: string | null;
+      dependencies: Record<string, boolean>;
+      missingDeps: string[];
+      readers: string[];
+      certs: string[];
+      matched_cert?: { cert: string; rule: string } | null;
+      cert_error?: string;
+      configured_certs: number;
+      decryptable_pins: number;
+      error?: string;
+    }>;
+    installDeps: () => Promise<{ ok: boolean; output: string }>;
+    login: (opts?: { skipPreflight?: boolean }) => Promise<{
+      ok: boolean;
+      code: number;
+      reason: string;
+      user?: string;
+      screenshotPath?: string;
+      message: string;
+    }>;
+    openUi: () => Promise<{ ok: boolean; message: string }>;
+    watchStart: () => Promise<{ ok: boolean; watching: boolean; message: string }>;
+    watchStop: () => Promise<{ ok: boolean; watching: boolean; message: string }>;
+    toggleTask: (install: boolean) => Promise<{ ok: boolean; message: string }>;
+    openLogOrShot: (kind: "log" | "screenshot", targetPath?: string) => Promise<{ ok: boolean; error?: string }>;
+    onEvent: (
+      cb: (evt: {
+        event: string;
+        reason: string;
+        cdpPort: number;
+        screenshotPath: string;
+        logPath: string;
+        statePath: string;
+        url: string;
+        timestamp: number;
+      }) => void,
+    ) => () => void;
   };
   skills: {
     list: () => Promise<
@@ -668,6 +742,18 @@ const bridge: WanwuBridge = {
     saveConfig: (patch) => ipcRenderer.invoke("kusto:saveConfig", patch),
     checkAuth: () => ipcRenderer.invoke("kusto:checkAuth"),
     login: (cloud) => ipcRenderer.invoke("kusto:login", cloud),
+  },
+  epass: {
+    getStatus: () => ipcRenderer.invoke("epass:getStatus"),
+    doctor: () => ipcRenderer.invoke("epass:doctor"),
+    installDeps: () => ipcRenderer.invoke("epass:installDeps"),
+    login: (opts) => ipcRenderer.invoke("epass:login", opts),
+    openUi: () => ipcRenderer.invoke("epass:openUi"),
+    watchStart: () => ipcRenderer.invoke("epass:watchStart"),
+    watchStop: () => ipcRenderer.invoke("epass:watchStop"),
+    toggleTask: (install) => ipcRenderer.invoke("epass:toggleTask", install),
+    openLogOrShot: (kind, targetPath) => ipcRenderer.invoke("epass:openLogOrShot", kind, targetPath),
+    onEvent: (cb) => on("epass:event", (evt) => cb(evt as never)),
   },
   skills: {
     list: () => ipcRenderer.invoke("skills:list"),

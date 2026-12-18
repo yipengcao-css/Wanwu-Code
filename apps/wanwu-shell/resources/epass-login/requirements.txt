@@ -1,0 +1,4 @@
+# 核心运行依赖（复用系统已安装的 Microsoft Edge，无需执行 playwright install）
+playwright
+pywinauto
+# 可选：需要失败自动桌面截屏时可额外安装 Pillow

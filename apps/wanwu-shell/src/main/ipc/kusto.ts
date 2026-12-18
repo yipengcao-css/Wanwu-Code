@@ -4,7 +4,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { userEpassRoot } from "../epassInstall.js";
 import { bundledPackStats } from "../skillPackInstall.js";
+import { hasConfiguredEpass, runEpassLoginFromShell } from "./epass.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,6 +15,7 @@ export interface KustoConfig {
   cloud: "AzureChinaCloud" | "AzureCloud";
   authMethod: "azure-cli" | "service-principal";
   customClustersText: string;
+  epassAutoRenew: boolean;
 }
 
 export interface KustoAuthSnapshot {
@@ -35,6 +38,7 @@ const DEFAULT_KUSTO_CONFIG: KustoConfig = {
   cloud: "AzureChinaCloud",
   authMethod: "azure-cli",
   customClustersText: "",
+  epassAutoRenew: true,
 };
 
 function configFilePath(): string {
@@ -51,6 +55,7 @@ export function loadKustoConfig(): KustoConfig {
       cloud: parsed.cloud === "AzureCloud" ? "AzureCloud" : "AzureChinaCloud",
       authMethod: parsed.authMethod === "service-principal" ? "service-principal" : "azure-cli",
       customClustersText: typeof parsed.customClustersText === "string" ? parsed.customClustersText : "",
+      epassAutoRenew: parsed.epassAutoRenew !== false,
     };
   } catch {
     return { ...DEFAULT_KUSTO_CONFIG };
@@ -70,6 +75,8 @@ export function saveKustoConfig(patch: Partial<KustoConfig>): KustoConfig {
           : cur.authMethod,
     customClustersText:
       patch.customClustersText !== undefined ? String(patch.customClustersText) : cur.customClustersText,
+    epassAutoRenew:
+      patch.epassAutoRenew !== undefined ? Boolean(patch.epassAutoRenew) : cur.epassAutoRenew,
   };
   const file = configFilePath();
   mkdirSync(path.dirname(file), { recursive: true });
@@ -131,6 +138,8 @@ export function kustoConfigEnv(): Record<string, string> {
     WANWU_NATIVE_KUSTO: cfg.enabled ? "1" : "0",
     AZURE_CLOUD: cfg.cloud,
     KUSTO_AUTH_METHOD: cfg.authMethod,
+    WANWU_EPASS_AUTO_RENEW: cfg.epassAutoRenew ? "1" : "0",
+    WANWU_EPASS_DIR: userEpassRoot(),
   };
   if (custom.length) {
     env.WANWU_KUSTO_CUSTOM_CLUSTERS = JSON.stringify(custom);
@@ -183,6 +192,19 @@ export async function checkAzureCliAuth(): Promise<KustoAuthSnapshot> {
 
 export async function loginAzureCli(cloud: "AzureChinaCloud" | "AzureCloud"): Promise<KustoAuthSnapshot> {
   try {
+    // On Windows China cloud, prefer the configured ePass2003 smart-card flow (with preflight & anti-lockout).
+    if (cloud === "AzureChinaCloud" && loadKustoConfig().epassAutoRenew && hasConfiguredEpass()) {
+      const ep = await runEpassLoginFromShell({ ensureChinaCloud: true });
+      if (ep.ok) {
+        return checkAzureCliAuth();
+      }
+      return {
+        azInstalled: ep.reason !== "az_not_found",
+        loggedIn: false,
+        cloud,
+        error: ep.message,
+      };
+    }
     await execFileAsync("az", ["cloud", "set", "--name", cloud], {
       shell: process.platform === "win32",
       timeout: 15_000,

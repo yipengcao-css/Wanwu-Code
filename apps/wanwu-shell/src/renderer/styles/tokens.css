@@ -3901,3 +3901,80 @@ button {
   opacity: 0.55;
   cursor: default;
 }
+
+/* ePass2003 SmartCard Auto-Login Panel & Alert Toast */
+.epass-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(79, 140, 255, 0.24);
+  background: rgba(11, 18, 34, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.epass-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #cfe0ff;
+}
+
+.epass-status-box {
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #cbe7db;
+  background: rgba(24, 58, 48, 0.45);
+  border: 1px solid rgba(42, 212, 160, 0.35);
+}
+
+.epass-status-box.blocked {
+  color: #ffd1d6;
+  background: rgba(96, 22, 32, 0.55);
+  border-color: rgba(245, 92, 110, 0.55);
+}
+
+.epass-alert-toast {
+  position: fixed;
+  top: calc(var(--ww-orbit-h) + 10px);
+  right: 16px;
+  z-index: 60;
+  max-width: 440px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 193, 74, 0.52);
+  background: rgba(22, 24, 34, 0.96);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ww-text);
+}
+
+.epass-alert-toast.danger {
+  border-color: rgba(245, 92, 110, 0.68);
+  background: rgba(38, 16, 22, 0.96);
+}
+
+.epass-alert-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: #ffe2a4;
+}
+
+.epass-alert-toast.danger .epass-alert-title {
+  color: #ffadb7;
+}
+
+.epass-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
